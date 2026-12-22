@@ -1,0 +1,24 @@
+{
+  "$schema": "../../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "sageControl (preview)",
+  "identifier": "dev.sagecontrol.app.preview",
+  "build": {
+    "beforeBuildCommand": "node scripts/export-desktop.cjs preview"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "sageControl (preview)",
+        "width": 1680,
+        "height": 1050,
+        "dragDropEnabled": false,
+        "titleBarStyle": "Overlay",
+        "trafficLightPosition": {
+          "x": 22,
+          "y": 22
+        },
+        "hiddenTitle": true
+      }
+    ]
+  }
+}

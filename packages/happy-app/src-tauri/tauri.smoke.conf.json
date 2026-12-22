@@ -1,0 +1,16 @@
+{
+  "$schema": "../../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "sageControl (smoke)",
+  "identifier": "dev.sagecontrol.app.smoke",
+  "build": {
+    "beforeBuildCommand": "true"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "sageControl (smoke)",
+        "visible": false
+      }
+    ]
+  }
+}

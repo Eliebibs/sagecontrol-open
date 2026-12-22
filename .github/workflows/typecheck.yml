@@ -1,0 +1,43 @@
+name: Expo app checks
+
+on:
+    pull_request:
+        paths:
+            - 'packages/happy-app/**'
+            - 'packages/happy-wire/**'
+            - 'pnpm-lock.yaml'
+            - '.github/workflows/typecheck.yml'
+    push:
+        branches:
+            - main
+        paths:
+            - 'packages/happy-app/**'
+            - 'packages/happy-wire/**'
+            - 'pnpm-lock.yaml'
+            - '.github/workflows/typecheck.yml'
+
+jobs:
+    typecheck:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v4
+
+            - name: Install pnpm
+              uses: pnpm/action-setup@v4
+
+            - name: Setup Node
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 20
+                  cache: pnpm
+
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
+
+            - name: TypeScript typecheck
+              run: pnpm --filter happy-app typecheck
+
+            - name: Long-session performance regressions
+              run: pnpm --filter happy-app test:performance

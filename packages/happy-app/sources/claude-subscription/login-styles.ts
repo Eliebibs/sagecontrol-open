@@ -1,0 +1,28 @@
+import { StyleSheet } from 'react-native-unistyles';
+
+export const styles = StyleSheet.create((theme) => ({
+    dialog: { backgroundColor: theme.colors.surface, borderRadius: theme.radius.xxl,
+        borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.divider,
+        overflow: 'hidden', ...theme.elevation.high },
+    header: { flexDirection: 'row', alignItems: 'center', padding: theme.spacing.lg,
+        gap: theme.spacing.md, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.divider },
+    title: { flex: 1, fontFamily: theme.typography.family.sansSemibold,
+        fontSize: theme.typography.size.title3, color: theme.colors.text },
+    body: { padding: theme.spacing.lg, gap: theme.spacing.md },
+    row: { flexDirection: 'row', alignItems: 'center', gap: theme.spacing.sm, flexWrap: 'wrap' },
+    button: { paddingHorizontal: theme.spacing.md, paddingVertical: theme.spacing.sm,
+        borderRadius: theme.radius.md, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.divider },
+    text: { fontFamily: theme.typography.family.sans, fontSize: theme.typography.size.small,
+        lineHeight: theme.typography.lineHeight.small, color: theme.colors.text },
+    muted: { fontFamily: theme.typography.family.sans, fontSize: theme.typography.size.footnote,
+        lineHeight: theme.typography.lineHeight.footnote, color: theme.colors.textSecondary },
+    heading: { fontFamily: theme.typography.family.sansSemibold, fontSize: theme.typography.size.body, color: theme.colors.text },
+    error: { fontFamily: theme.typography.family.sans, fontSize: theme.typography.size.small, color: theme.colors.textDestructive },
+    notice: { padding: theme.spacing.md, backgroundColor: theme.colors.surfaceHigh, borderRadius: theme.radius.md,
+        fontFamily: theme.typography.family.sans, fontSize: theme.typography.size.small, color: theme.colors.text },
+    url: { fontFamily: theme.typography.family.mono, fontSize: theme.typography.size.footnote,
+        lineHeight: theme.typography.lineHeight.footnote, color: theme.colors.textLink },
+    input: { padding: theme.spacing.md, borderRadius: theme.radius.md,
+        borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.divider,
+        fontFamily: theme.typography.family.mono, fontSize: theme.typography.size.small, color: theme.colors.text },
+}));

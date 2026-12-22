@@ -1,0 +1,3066 @@
+import React from 'react';
+import {
+    View,
+    Text,
+    Platform,
+    Pressable,
+    Modal as RNModal,
+    TouchableWithoutFeedback,
+    Animated,
+    Easing,
+    TextInput,
+    ScrollView,
+    LayoutAnimation,
+    ActivityIndicator,
+    TextInputSelectionChangeEventData,
+    NativeSyntheticEvent,
+    Image as RNImage,
+    Keyboard,
+    useWindowDimensions,
+} from 'react-native';
+import { GlassView } from 'expo-glass-effect';
+import { Ionicons, Octicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
+import { Typography } from '@/constants/Typography';
+import { layout } from '@/components/layout';
+import {
+    MultiTextInput,
+    MULTI_TEXT_INPUT_LINE_HEIGHT,
+    type KeyPressEvent,
+} from '@/components/MultiTextInput';
+import { StyleSheet, useUnistyles } from 'react-native-unistyles';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { KeyboardAvoidingView, KeyboardStickyView } from 'react-native-keyboard-controller';
+import Constants from 'expo-constants';
+import { useHeaderHeight } from '@/utils/responsive';
+import { t } from '@/text';
+import { useAllMachines, useLocalSetting, useLocalSettingMutable, useSessions, useSetting, storage } from '@/sync/storage';
+import type { NewSessionAgentType } from '@/sync/persistence';
+import { sync } from '@/sync/sync';
+import { isMachineOnline } from '@/utils/machineUtils';
+import { startAgentInNewTab } from '@/panes/splitWithNewSession';
+import { machineSpawnNewSession, sessionSetAgentModes, type SessionAgentModesPatch } from '@/sync/ops';
+import { createWorktree, listWorktrees } from '@/utils/worktree';
+import { resolveAbsolutePath } from '@/utils/pathUtils';
+import { formatPathRelativeToHome, formatLastSeen } from '@/utils/sessionUtils';
+import { useNavigateToSession } from '@/hooks/useNavigateToSession';
+import { useNewSessionDraft } from '@/hooks/useNewSessionDraft';
+import { useShallow } from 'zustand/react/shallow';
+import type { MultiTextInputHandle } from '@/components/MultiTextInput';
+import { Modal } from '@/modal';
+import { tabLabel, usePanesStore } from '@/panes/panesStore';
+import { collectLeaves } from '@/panes/paneTree';
+import type { Machine, Session } from '@/sync/storageTypes';
+import {
+    getHardcodedPermissionModes,
+    getHardcodedModelModes,
+    getEffortLevelsForModel,
+    getSupportsWorktree,
+    type PermissionMode,
+    type ModelMode,
+    type EffortLevel,
+} from '@/components/modelModeOptions';
+import { isRunningOnMac } from '@/utils/platform';
+import { getNewSessionSidebarLayout } from '@/utils/newSessionSidebarLayout';
+import { getAgentPickerItems, getModePickerItems } from '@/utils/newSessionPickerItems';
+import { pathPickerItemMatches } from '@/utils/pathPickerFilter';
+import { resolveAgentDefaultConfig } from '@/sync/agentDefaults';
+import { MobileGlassSurface } from '@/components/MobileGlass';
+import { BubblePressable } from '@/components/BubblePressable';
+import { Kbd } from '@/components/Kbd';
+import { hapticsLight } from '@/components/haptics';
+import { Header } from '@/components/navigation/Header';
+import { MOBILE_GLASS_HEADER_HEIGHT } from '@/components/navigation/headerMetrics';
+import {
+    AnimatedClickAwayBackdrop,
+    AnimatedPopup,
+    LocalBlurHalo,
+} from '@/components/AnimatedOverlay';
+
+// Agent icon assets
+const agentIcons = {
+    claude: require('@/assets/images/icon-claude.png'),
+    kimi: require('@/assets/images/icon-claude.png'),
+    codex: require('@/assets/images/icon-gpt.png'),
+    openclaw: require('@/assets/images/icon-openclaw.png'),
+    gemini: require('@/assets/images/icon-gemini.png'),
+    agy: require('@/assets/images/icon-agy.png'),
+};
+
+type AgentKey = NewSessionAgentType;
+const ALL_AGENTS: { key: AgentKey; label: string }[] = [
+    { key: 'claude', label: 'Claude Code' },
+    { key: 'codex', label: 'Codex' },
+    { key: 'kimi', label: 'Kimi' },
+    { key: 'openclaw', label: 'OpenClaw' },
+    { key: 'agy', label: 'Agy' },
+];
+
+const SHOW_KEYBOARD_HINT = Platform.OS === 'web'
+    && !(typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
+
+type PickerItem = { key: string; label: string; subtitle?: string; dimmed?: boolean };
+
+type PickerType = 'machine' | 'path' | 'worktree' | 'agent' | 'model' | 'effort' | 'permission' | 'settings' | 'tab';
+
+const NATIVE_PICKER_TOP: Record<PickerType, number> = {
+    machine: 48,
+    path: 96,
+    agent: 144,
+    model: 144,
+    effort: 144,
+    permission: 192,
+    settings: 144,
+    tab: 96,
+    worktree: 144,
+};
+const NATIVE_PICKER_ESTIMATED_HEIGHT = 264;
+const NATIVE_COMPOSER_RESERVED_HEIGHT = 98;
+
+type PermissionStyle = { color: string; icon: 'play-forward' | 'pause' };
+type PermissionColors = {
+    acceptEdits: string;
+    plan: string;
+    bypass: string;
+    yolo: string;
+    readOnly: string;
+};
+
+function findPreferredModeIndex<T extends { key: string }>(
+    options: T[],
+    preferredKeys: Array<string | null | undefined>,
+): number {
+    for (const key of preferredKeys) {
+        if (!key) continue;
+        const index = options.findIndex((option) => option.key === key);
+        if (index >= 0) {
+            return index;
+        }
+    }
+    return 0;
+}
+
+const COMPOSER_INPUT_VERTICAL_PADDING = Platform.OS === 'web' ? 10 : 8;
+// Taller composer on web/desktop where vertical space is plentiful; keep the
+// compact cap on native mobile so the input doesn't dominate the screen.
+const COMPOSER_INPUT_MAX_HEIGHT = Platform.OS === 'web' ? 480 : 240;
+const COMPOSER_SEND_BUTTON_SIZE = 32;
+const WORKTREE_PATH_DEBOUNCE_MS = 300;
+
+function trimPathInput(path: string | null | undefined): string {
+    return path?.trim() ?? '';
+}
+
+function trimTrailingPathSeparator(path: string): string {
+    if (path === '/' || /^[A-Za-z]:[\\/]?$/.test(path)) {
+        return path;
+    }
+    return path.replace(/[\\/]+$/, '');
+}
+
+function normalizePathForComparison(path: string | null | undefined, homeDir?: string): string | null {
+    const trimmed = trimPathInput(path);
+    if (!trimmed) {
+        return null;
+    }
+    return trimTrailingPathSeparator(resolveAbsolutePath(trimmed, homeDir));
+}
+
+function getPermissionStyle(key: string, permission: PermissionColors): PermissionStyle | null {
+    switch (key) {
+        case 'acceptEdits':
+        case 'auto_edit':
+            return { color: permission.acceptEdits, icon: 'play-forward' };
+        case 'plan':
+            return { color: permission.plan, icon: 'pause' };
+        case 'dontAsk':
+        case 'safe-yolo':
+            return { color: permission.bypass, icon: 'play-forward' };
+        case 'bypassPermissions':
+        case 'yolo':
+            return { color: permission.yolo, icon: 'play-forward' };
+        case 'read-only':
+            return { color: permission.readOnly, icon: 'pause' };
+        default:
+            return null;
+    }
+}
+
+const SHEET_TRAVEL = 300;
+
+// Bottom sheet modal — native formSheet on iOS, slide-up sheet on Android
+function BottomSheet({
+    visible,
+    onClose,
+    children,
+}: {
+    visible: boolean;
+    onClose: () => void;
+    children: React.ReactNode;
+}) {
+    const { theme } = useUnistyles();
+    const safeArea = useSafeAreaInsets();
+
+    if (Platform.OS === 'ios') {
+        return (
+            <RNModal
+                visible={visible}
+                animationType="slide"
+                presentationStyle="formSheet"
+                onRequestClose={onClose}
+            >
+                <MobileGlassSurface
+                    nativeEffect
+                    intensity={86}
+                    glassEffectStyle="regular"
+                    tintColor={theme.colors.glass.overlayTint}
+                    style={[sheetStyles.iosContainer, { backgroundColor: theme.colors.glass.overlay }]}
+                >
+                    <View style={sheetStyles.handleRow}>
+                        <View style={[sheetStyles.handle, { backgroundColor: theme.colors.textSecondary }]} />
+                    </View>
+                    {children}
+                    <View style={{ height: safeArea.bottom }} />
+                </MobileGlassSurface>
+            </RNModal>
+        );
+    }
+
+    // Android: slide-up sheet with backdrop
+    const fadeAnim = React.useRef(new Animated.Value(0)).current;
+    const slideAnim = React.useRef(new Animated.Value(SHEET_TRAVEL)).current;
+
+    const { duration: motionDuration, bezier } = theme.motion;
+    React.useEffect(() => {
+        const curve = visible ? bezier.entrance : bezier.exit;
+        const easing = Easing.bezier(curve[0], curve[1], curve[2], curve[3]);
+        const ms = visible ? motionDuration.slow : motionDuration.base;
+        Animated.parallel([
+            Animated.timing(fadeAnim, { toValue: visible ? 1 : 0, duration: ms, easing, useNativeDriver: true }),
+            Animated.timing(slideAnim, { toValue: visible ? 0 : SHEET_TRAVEL, duration: ms, easing, useNativeDriver: true }),
+        ]).start();
+    }, [visible, fadeAnim, slideAnim, motionDuration.slow, motionDuration.base, bezier]);
+
+    return (
+        <RNModal
+            visible={visible}
+            transparent
+            animationType="none"
+            onRequestClose={onClose}
+        >
+            <View style={sheetStyles.overlay}>
+                <TouchableWithoutFeedback onPress={onClose}>
+                    <Animated.View style={[sheetStyles.backdrop, { opacity: fadeAnim }]}>
+                        <View pointerEvents="none" style={sheetStyles.backdropScrim} />
+                    </Animated.View>
+                </TouchableWithoutFeedback>
+                <Animated.View
+                    style={[
+                        sheetStyles.sheet,
+                        {
+                            transform: [{ translateY: slideAnim }],
+                        },
+                    ]}
+                >
+                    <LocalBlurHalo borderRadius={24} expansion={16} />
+                    <MobileGlassSurface
+                        nativeEffect
+                        intensity={86}
+                        glassEffectStyle="regular"
+                        tintColor={theme.colors.glass.overlayTint}
+                        style={[
+                            sheetStyles.sheetSurface,
+                            {
+                                backgroundColor: theme.colors.glass.overlay,
+                                paddingBottom: Math.max(16, safeArea.bottom),
+                                borderColor: theme.colors.glass.border,
+                            },
+                        ]}
+                    >
+                    <View style={sheetStyles.handleRow}>
+                        <View style={[sheetStyles.handle, { backgroundColor: theme.colors.textSecondary }]} />
+                    </View>
+                    {children}
+                    </MobileGlassSurface>
+                </Animated.View>
+            </View>
+        </RNModal>
+    );
+}
+
+// Generic picker content — reused for machine, path, and worktree selection
+function PickerContent({
+    title,
+    fixedItems,
+    items,
+    selectedKey,
+    onSelect,
+    searchPlaceholder,
+    searchEnabled = true,
+    embedded = false,
+}: {
+    title: string;
+    fixedItems?: PickerItem[];
+    items: PickerItem[];
+    selectedKey: string | null;
+    onSelect: (key: string) => void;
+    searchPlaceholder?: string;
+    searchEnabled?: boolean;
+    embedded?: boolean;
+}) {
+    const { theme } = useUnistyles();
+    const [search, setSearch] = React.useState('');
+    const shouldShowSearch = searchEnabled && (!embedded || items.length + (fixedItems?.length ?? 0) > 4);
+
+    const filtered = React.useMemo(() => {
+        if (!shouldShowSearch || !search) return items;
+        const q = search.toLowerCase();
+        return items.filter(item => item.label.toLowerCase().includes(q));
+    }, [shouldShowSearch, search, items]);
+
+    const renderOption = (item: PickerItem) => {
+        const isSelected = item.key === selectedKey;
+        return (
+            <BubblePressable
+                key={item.key}
+                style={(p) => [
+                    pickerStyles.option,
+                    embedded && pickerStyles.embeddedOption,
+                    p.pressed && pickerStyles.optionPressed,
+                    item.dimmed && { opacity: 0.45 },
+                ]}
+                onPress={() => onSelect(item.key)}
+            >
+                <Octicons
+                    name={isSelected ? 'check-circle-fill' : 'circle'}
+                    size={16}
+                    color={isSelected ? theme.colors.text : theme.colors.textSecondary}
+                />
+                <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={[pickerStyles.optionText, { color: theme.colors.text }]} numberOfLines={1}>
+                        {item.label}
+                    </Text>
+                    {item.subtitle && (
+                        <Text style={[pickerStyles.optionText, { color: theme.colors.textSecondary, fontSize: theme.typography.size.small }]} numberOfLines={1}>
+                            {item.subtitle}
+                        </Text>
+                    )}
+                </View>
+            </BubblePressable>
+        );
+    };
+
+    return (
+        <View style={[pickerStyles.container, embedded && pickerStyles.embeddedContainer]}>
+            {!embedded && (
+                <Text style={[pickerStyles.title, { color: theme.colors.text }]}>{title}</Text>
+            )}
+
+            {shouldShowSearch && (
+                <View style={[
+                    pickerStyles.searchRow,
+                    { backgroundColor: embedded ? 'transparent' : theme.colors.input.background },
+                    embedded && pickerStyles.embeddedSearchRow,
+                ]}>
+                    <Ionicons name="search" size={16} color={theme.colors.textSecondary} />
+                    <TextInput
+                        value={search}
+                        onChangeText={setSearch}
+                        placeholder={searchPlaceholder ?? 'search...'}
+                        placeholderTextColor={theme.colors.textSecondary}
+                        style={[pickerStyles.searchInput, { color: theme.colors.text }]}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                    />
+                </View>
+            )}
+
+            <ScrollView
+                style={[pickerStyles.optionList, embedded && pickerStyles.embeddedOptionList]}
+                contentContainerStyle={embedded && pickerStyles.embeddedOptionListContent}
+                keyboardShouldPersistTaps="handled"
+            >
+                {fixedItems?.map(renderOption)}
+                {fixedItems && fixedItems.length > 0 && filtered.length > 0 && (
+                    <View style={[pickerStyles.divider, { backgroundColor: theme.colors.divider }]} />
+                )}
+                {filtered.map(renderOption)}
+                {filtered.length === 0 && search.length > 0 && (
+                    <Text style={[pickerStyles.emptyText, { color: theme.colors.textSecondary }]}>
+                        no results
+                    </Text>
+                )}
+            </ScrollView>
+        </View>
+    );
+}
+
+type ComposerSettingPickerType = Extract<PickerType, 'model' | 'effort' | 'permission'>;
+
+function ComposerSettingsContent({
+    items,
+    onSelect,
+}: {
+    items: Array<{
+        key: ComposerSettingPickerType;
+        label: string;
+        value: string;
+        icon: keyof typeof Ionicons.glyphMap;
+    }>;
+    onSelect: (key: ComposerSettingPickerType) => void;
+}) {
+    const { theme } = useUnistyles();
+
+    return (
+        <View style={[
+            pickerStyles.container,
+            pickerStyles.embeddedContainer,
+            pickerStyles.composerSettingsContainer,
+        ]}>
+            <Text style={[pickerStyles.sectionLabel, { color: theme.colors.textSecondary }]}>{t('settings.title')}</Text>
+            <View style={pickerStyles.embeddedOptionListContent}>
+                {items.map((item) => (
+                    <BubblePressable
+                        key={item.key}
+                        onPress={() => onSelect(item.key)}
+                        style={(pressedState) => [
+                            pickerStyles.option,
+                            pickerStyles.embeddedOption,
+                            pressedState.pressed && pickerStyles.optionPressed,
+                        ]}
+                    >
+                        <Ionicons name={item.icon} size={17} color={theme.colors.textSecondary} />
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                            <Text style={[pickerStyles.optionText, { color: theme.colors.textSecondary, fontSize: theme.typography.size.footnote }]}>
+                                {item.label}
+                            </Text>
+                            <Text style={[pickerStyles.optionText, { color: theme.colors.text }]} numberOfLines={1}>
+                                {item.value}
+                            </Text>
+                        </View>
+                        <Ionicons name="chevron-forward" size={15} color={theme.colors.groupped.chevron} />
+                    </BubblePressable>
+                ))}
+            </View>
+        </View>
+    );
+}
+
+function ComposerSettingsPickerContent({
+    title,
+    items,
+    selectedKey,
+    onBack,
+    onSelect,
+}: {
+    title: string;
+    items: PickerItem[];
+    selectedKey: string | null;
+    onBack: () => void;
+    onSelect: (key: string) => void;
+}) {
+    const { theme } = useUnistyles();
+
+    return (
+        <View style={[pickerStyles.container, pickerStyles.embeddedContainer]}>
+            <View style={pickerStyles.composerPickerHeader}>
+                <BubblePressable
+                    onPress={onBack}
+                    hitSlop={6}
+                    style={(pressedState) => [
+                        pickerStyles.composerPickerBackButton,
+                        pressedState.pressed && pickerStyles.optionPressed,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel={t('common.back')}
+                >
+                    <Ionicons name="chevron-back" size={20} color={theme.colors.text} />
+                </BubblePressable>
+                <Text style={[pickerStyles.composerPickerTitle, { color: theme.colors.text }]} numberOfLines={1}>
+                    {title}
+                </Text>
+            </View>
+            <PickerContent
+                title={title}
+                items={items}
+                selectedKey={selectedKey}
+                searchEnabled={false}
+                onSelect={onSelect}
+                embedded
+            />
+        </View>
+    );
+}
+
+function PathPickerContent({
+    title,
+    items,
+    savedItems = [],
+    value,
+    homeDir,
+    onChangeValue,
+    onDone,
+    onToggleSaved,
+    embedded = false,
+}: {
+    title: string;
+    items: PickerItem[];
+    savedItems?: PickerItem[];
+    value: string | null;
+    homeDir?: string;
+    onChangeValue: (value: string) => void;
+    onDone?: () => void;
+    onToggleSaved?: (path: string, name: string) => void;
+    embedded?: boolean;
+}) {
+    const { theme } = useUnistyles();
+    const inputRef = React.useRef<TextInput>(null);
+    const currentValue = value ?? '';
+    const [selection, setSelection] = React.useState<{ start: number; end: number } | undefined>(undefined);
+
+    React.useEffect(() => {
+        // Embedded mobile pickers are positioned next to their trigger. Opening
+        // the keyboard before that layout settles leaves the absolute popup at
+        // its pre-keyboard coordinates and makes it overlap the composer.
+        // Recent paths remain immediately selectable; focus the custom path
+        // field only after the user explicitly taps it.
+        if (embedded) {
+            return;
+        }
+        const timeout = setTimeout(() => {
+            inputRef.current?.focus();
+        }, 50);
+        return () => clearTimeout(timeout);
+    }, [embedded]);
+
+    const matchedItemKey = React.useMemo(() => {
+        const normalizedValue = normalizePathForComparison(currentValue, homeDir);
+        if (!normalizedValue) {
+            return null;
+        }
+
+        const match = [...savedItems, ...items].find((item) =>
+            normalizePathForComparison(item.key, homeDir) === normalizedValue,
+        );
+
+        return match?.key ?? null;
+    }, [currentValue, homeDir, items, savedItems]);
+
+    const filterQuery = matchedItemKey != null ? '' : currentValue;
+    const matchesQuery = React.useCallback(
+        (item: PickerItem) => pathPickerItemMatches(item, filterQuery, matchedItemKey),
+        [filterQuery, matchedItemKey],
+    );
+
+    const filteredSaved = React.useMemo(
+        () => savedItems.filter(matchesQuery),
+        [savedItems, matchesQuery],
+    );
+    const filteredRecent = React.useMemo(
+        () => items.filter(matchesQuery),
+        [items, matchesQuery],
+    );
+
+    const savedPathSet = React.useMemo(() => {
+        const set = new Set<string>();
+        for (const item of savedItems) {
+            const normalized = normalizePathForComparison(item.key, homeDir);
+            if (normalized) set.add(normalized);
+        }
+        return set;
+    }, [savedItems, homeDir]);
+
+    const handleSuggestionPress = React.useCallback((item: PickerItem) => {
+        const nextValue = item.subtitle ? formatPathRelativeToHome(item.key, homeDir) : item.label;
+        const nextSelection = { start: nextValue.length, end: nextValue.length };
+
+        onChangeValue(nextValue);
+        setSelection(nextSelection);
+
+        setTimeout(() => {
+            inputRef.current?.focus();
+        }, 0);
+    }, [onChangeValue, homeDir]);
+
+    const isCustomPath = currentValue.trim().length > 0 && matchedItemKey === null;
+    const handleSelectionChange = React.useCallback((event: NativeSyntheticEvent<TextInputSelectionChangeEventData>) => {
+        setSelection(event.nativeEvent.selection);
+    }, []);
+    const doneIconColor = theme.colors.header.tint;
+
+    return (
+        <View style={[pickerStyles.container, embedded && pickerStyles.embeddedContainer]}>
+            {!embedded && (
+                <View style={pickerStyles.titleRow}>
+                    <Text style={[pickerStyles.title, { color: theme.colors.text }]}>{title}</Text>
+                    {Platform.OS !== 'web' && onDone && (
+                        <BubblePressable
+                            onPress={onDone}
+                            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                            style={({ pressed }) => [
+                                pickerStyles.doneButtonPressable,
+                                { opacity: pressed ? 0.82 : 1 },
+                            ]}
+                            accessibilityRole="button"
+                            accessibilityLabel="Done"
+                        >
+                            <GlassView
+                                glassEffectStyle="regular"
+                                tintColor="rgba(255,255,255,0.10)"
+                                isInteractive={true}
+                                style={[
+                                    pickerStyles.doneButtonGlass,
+                                    { borderColor: 'rgba(255,255,255,0.16)' },
+                                ]}
+                            >
+                                <Ionicons
+                                    name="checkmark"
+                                    size={20}
+                                    color={doneIconColor}
+                                />
+                            </GlassView>
+                        </BubblePressable>
+                    )}
+                </View>
+            )}
+
+            <View
+                style={[
+                    pickerStyles.pathInputRow,
+                    {
+                        backgroundColor: embedded ? 'transparent' : theme.colors.input.background,
+                        borderColor: embedded ? 'transparent' : theme.colors.divider,
+                    },
+                    embedded && pickerStyles.embeddedPathInputRow,
+                ]}
+            >
+                <Ionicons name="folder-outline" size={16} color={theme.colors.textSecondary} />
+                <View style={pickerStyles.pathInputField}>
+                    <TextInput
+                        ref={inputRef}
+                        value={currentValue}
+                        onChangeText={onChangeValue}
+                        onSelectionChange={handleSelectionChange}
+                        selection={selection}
+                        placeholder="Enter project path"
+                        placeholderTextColor={theme.colors.textSecondary}
+                        style={[
+                            pickerStyles.pathTextInput,
+                            embedded && pickerStyles.embeddedPathTextInput,
+                            { color: theme.colors.text },
+                        ]}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        multiline={false}
+                        numberOfLines={1}
+                        returnKeyType="done"
+                        onSubmitEditing={onDone}
+                    />
+                </View>
+            </View>
+
+            {isCustomPath && (
+                <Text style={[pickerStyles.pathMetaText, { color: theme.colors.textSecondary }]}>
+                    using custom path above
+                </Text>
+            )}
+
+            <ScrollView
+                style={[pickerStyles.optionList, embedded && pickerStyles.embeddedOptionList]}
+                contentContainerStyle={embedded && pickerStyles.embeddedOptionListContent}
+                keyboardShouldPersistTaps="handled"
+            >
+                {filteredSaved.length > 0 && (
+                    <>
+                        <Text
+                            style={[pickerStyles.sectionLabel, pickerStyles.sectionLabelInline, { color: theme.colors.textSecondary }]}
+                        >
+                            Saved
+                        </Text>
+                        {filteredSaved.map((item) => renderPathRow(item, true))}
+                    </>
+                )}
+
+                <Text
+                    style={[pickerStyles.sectionLabel, pickerStyles.sectionLabelInline, { color: theme.colors.textSecondary }]}
+                >
+                    Recent
+                </Text>
+                {filteredRecent.map((item) => renderPathRow(item, false))}
+
+                {filteredRecent.length === 0 && (
+                    <Text style={[pickerStyles.emptyText, { color: theme.colors.textSecondary }]}>
+                        {items.length === 0 ? 'no recent projects yet' : 'no matches'}
+                    </Text>
+                )}
+            </ScrollView>
+        </View>
+    );
+
+    function renderPathRow(item: PickerItem, isSaved: boolean) {
+        const isSelected = item.key === matchedItemKey;
+        const normalized = normalizePathForComparison(item.key, homeDir);
+        const isPinned = isSaved || (normalized != null && savedPathSet.has(normalized));
+        const pinName = isSaved
+            ? item.label
+            : (formatPathRelativeToHome(item.key, homeDir).split('/').filter(Boolean).pop() || item.label);
+
+        return (
+            <BubblePressable
+                key={`${isSaved ? 'saved' : 'recent'}:${item.key}`}
+                style={(p) => [
+                    pickerStyles.option,
+                    embedded && pickerStyles.embeddedOption,
+                    p.pressed && pickerStyles.optionPressed,
+                ]}
+                onPress={() => handleSuggestionPress(item)}
+            >
+                <Ionicons
+                    name={isSaved ? 'bookmark' : 'folder-outline'}
+                    size={16}
+                    color={theme.colors.textSecondary}
+                />
+                <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={[pickerStyles.optionText, { color: theme.colors.text }]} numberOfLines={1}>
+                        {item.label}
+                    </Text>
+                    {item.subtitle && (
+                        <Text style={[pickerStyles.optionText, { color: theme.colors.textSecondary, fontSize: theme.typography.size.small }]} numberOfLines={1}>
+                            {item.subtitle}
+                        </Text>
+                    )}
+                </View>
+                {isSelected && (
+                    <Ionicons
+                        name="checkmark-circle"
+                        size={18}
+                        color={theme.colors.text}
+                    />
+                )}
+                {onToggleSaved && (
+                    <Pressable
+                        onPress={(e) => {
+                            e.stopPropagation?.();
+                            onToggleSaved(item.key, pinName);
+                        }}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                        accessibilityRole="button"
+                        accessibilityLabel={isPinned ? `Unsave ${item.label}` : `Save ${item.label}`}
+                        style={pickerStyles.pinButton}
+                    >
+                        <Ionicons
+                            name={isPinned ? 'bookmark' : 'bookmark-outline'}
+                            size={16}
+                            color={isPinned ? theme.colors.text : theme.colors.textSecondary}
+                        />
+                    </Pressable>
+                )}
+            </BubblePressable>
+        );
+    }
+}
+
+// Helper: get machine display name
+function getMachineName(machine: Machine): string {
+    return machine.metadata?.displayName || machine.metadata?.host || 'unknown';
+}
+
+// Owns the `input` subscription so the parent screen can stay decoupled from
+// keystroke-rate state changes. Memoized: parent re-renders (e.g. when
+// `canSend` flips or a picker opens) won't force the input to re-render
+// because all of its props are stable.
+type PromptInputProps = {
+    compact?: boolean;
+    onSubmitEditing?: () => void;
+    placeholder: string;
+    onKeyPress?: (e: KeyPressEvent) => boolean;
+};
+const PromptInput = React.memo(React.forwardRef<MultiTextInputHandle, PromptInputProps>(
+    function PromptInput(props, ref) {
+        const value = useNewSessionDraft((s) => s.input);
+        const onChangeText = useNewSessionDraft((s) => s.setInput);
+        return (
+            <MultiTextInput
+                ref={ref}
+                value={value}
+                onChangeText={onChangeText}
+                placeholder={props.placeholder}
+                lineHeight={MULTI_TEXT_INPUT_LINE_HEIGHT}
+                paddingTop={props.compact ? 0 : COMPOSER_INPUT_VERTICAL_PADDING}
+                paddingBottom={props.compact ? 0 : COMPOSER_INPUT_VERTICAL_PADDING}
+                maxHeight={props.compact ? MULTI_TEXT_INPUT_LINE_HEIGHT : COMPOSER_INPUT_MAX_HEIGHT}
+                multiline={!props.compact}
+                returnKeyType={props.compact ? 'done' : 'default'}
+                submitBehavior={props.compact ? 'blurAndSubmit' : 'newline'}
+                onSubmitEditing={props.onSubmitEditing}
+                onKeyPress={props.onKeyPress}
+            />
+        );
+    },
+));
+
+function NewSessionScreen() {
+    const { theme } = useUnistyles();
+    const safeArea = useSafeAreaInsets();
+    const headerHeight = useHeaderHeight();
+    const router = useRouter();
+    const { autoSubmit, path: linkPath, machine: linkMachine } = useLocalSearchParams<{ autoSubmit?: string; path?: string; machine?: string }>();
+    const navigation = useNavigation();
+    const navigateToSession = useNavigateToSession();
+
+    React.useEffect(() => {
+        const draftState = useNewSessionDraft.getState();
+        if (linkMachine) draftState.setMachineId(linkMachine);
+        if (linkPath) draftState.setPath(linkPath);
+    }, [linkPath, linkMachine]);
+
+    // Real data sources
+    const allMachines = useAllMachines({ includeOffline: true });
+    const sessions = useSessions();
+    const agentInputEnterToSend = useSetting('agentInputEnterToSend');
+    const agentDefaultOverrides = useSetting('agentDefaultOverrides');
+    const fileDiffsSidebarEnabled = useSetting('fileDiffsSidebar');
+    const zenMode = useLocalSetting('zenMode');
+    const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+
+    // Persisted draft state (survives navigation).
+    //
+    // We deliberately do NOT subscribe to `input` at the parent level here:
+    // typing flips `input` on every keystroke, and a parent re-render would
+    // cascade through the whole config box, machine/path pickers, and all
+    // the heavy `useMemo`s below. Instead, the input subtree (PromptInput)
+    // owns the subscription. `handleSend` reads the live value via
+    // `useNewSessionDraft.getState()` on demand, so typing stays isolated.
+    const draft = useNewSessionDraft(useShallow((s) => ({
+        selectedMachineId: s.selectedMachineId,
+        setMachineId: s.setMachineId,
+        selectedPath: s.selectedPath,
+        setPath: s.setPath,
+        agentType: s.agentType,
+        setAgentType: s.setAgentType,
+        permissionMode: s.permissionMode,
+        setPermissionMode: s.setPermissionMode,
+        modelMode: s.modelMode,
+        setModelMode: s.setModelMode,
+        effortLevel: s.effortLevel,
+        setEffortLevel: s.setEffortLevel,
+        sessionType: s.sessionType,
+        setSessionType: s.setSessionType,
+        worktreeKey: s.worktreeKey,
+        setWorktreeKey: s.setWorktreeKey,
+    })));
+    const selectedAgent = draft.agentType;
+    const setSelectedAgent = draft.setAgentType;
+    const selectedMachineId = draft.selectedMachineId;
+    const setSelectedMachineId = draft.setMachineId;
+    const selectedPath = draft.selectedPath;
+    const setSelectedPath = draft.setPath;
+    const [worktreeKey, setWorktreeKey] = React.useState<string>(
+        draft.worktreeKey ?? (draft.sessionType === 'worktree' ? '__new__' : '__none__')
+    );
+    React.useEffect(() => {
+        draft.setSessionType(worktreeKey !== '__none__' ? 'worktree' : 'simple');
+        draft.setWorktreeKey(worktreeKey === '__none__' || worktreeKey === '__new__' ? null : worktreeKey);
+    }, [worktreeKey]);
+
+    // Local-only UI state (not persisted)
+    const [permissionIndex, setPermissionIndex] = React.useState(0);
+    const [modelIndex, setModelIndex] = React.useState(0);
+    const [effortIndex, setEffortIndex] = React.useState(0);
+    const [isSpawning, setIsSpawning] = React.useState(false);
+    const [activePicker, setActivePicker] = React.useState<PickerType | null>(null);
+    const [composerSettingsPage, setComposerSettingsPage] = React.useState<ComposerSettingPickerType | null>(null);
+    const [mobileComposerHeight, setMobileComposerHeight] = React.useState(NATIVE_COMPOSER_RESERVED_HEIGHT);
+    const [mobileConfigHeight, setMobileConfigHeight] = React.useState(0);
+    const [nativePickerMeasuredHeight, setNativePickerMeasuredHeight] = React.useState<number | null>(null);
+    const autoSubmitStartedRef = React.useRef(false);
+    const composerInputRef = React.useRef<import('@/components/MultiTextInput').MultiTextInputHandle>(null);
+    const pendingPickerRef = React.useRef<PickerType | null>(null);
+    const pickerKeyboardSubscriptionRef = React.useRef<ReturnType<typeof Keyboard.addListener> | null>(null);
+    const pickerOpenTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const paneTabs = usePanesStore((s) => s.tabs);
+    const [targetTabId, setTargetTabId] = React.useState<string>('__new__');
+    const tabItems = React.useMemo(() => ([
+        { key: '__new__', label: 'New tab', subtitle: 'Open this agent on its own' },
+        ...paneTabs.map((tab, index) => {
+            const count = collectLeaves(tab.root).length;
+            return {
+                key: tab.id,
+                label: tabLabel(tab, index),
+                subtitle: count === 1 ? '1 agent' : `${count} agents`,
+            };
+        }),
+    ]), [paneTabs]);
+    React.useEffect(() => {
+        if (targetTabId !== '__new__' && !paneTabs.some((t) => t.id === targetTabId)) {
+            setTargetTabId('__new__');
+        }
+    }, [paneTabs, targetTabId]);
+    const targetTabLabel = tabItems.find((i) => i.key === targetTabId)?.label ?? 'New tab';
+
+    // Config collapse — auto-collapses when typing, expands when empty
+    const [isConfigExpanded, setIsConfigExpanded] = React.useState(true);
+
+    // Auto-select first machine when none selected (first-ever use, no draft)
+    React.useEffect(() => {
+        if (allMachines.length === 0) return;
+        const stillExists = selectedMachineId
+            && allMachines.some((m) => m.id === selectedMachineId);
+        if (stillExists) return;
+        setSelectedMachineId(allMachines[0].id);
+    }, [allMachines, selectedMachineId, setSelectedMachineId]);
+
+    const selectedMachine = React.useMemo(
+        () => allMachines.find(m => m.id === selectedMachineId) ?? null,
+        [allMachines, selectedMachineId],
+    );
+    const selectedHomeDir = selectedMachine?.metadata?.homeDir;
+
+    // Build machine picker items: online first, then offline
+    const machineItems = React.useMemo<PickerItem[]>(() => {
+        const sorted = [...allMachines].sort((a, b) => {
+            const aOnline = isMachineOnline(a) ? 0 : 1;
+            const bOnline = isMachineOnline(b) ? 0 : 1;
+            return aOnline - bOnline;
+        });
+        return sorted.map(m => ({
+            key: m.id,
+            label: getMachineName(m),
+            subtitle: isMachineOnline(m) ? t('status.online') : t('status.lastSeen', { time: formatLastSeen(m.activeAt, false) }),
+            dimmed: !isMachineOnline(m),
+        }));
+    }, [allMachines]);
+
+    // Build path items from session history for selected machine
+    const pathItems = React.useMemo<PickerItem[]>(() => {
+        if (!selectedMachineId || !sessions) return [];
+        const paths = new Set<string>();
+        for (const s of sessions) {
+            if (typeof s === 'string') continue;
+            const session = s as Session;
+            if (session.metadata?.machineId === selectedMachineId && session.metadata?.path) {
+                paths.add(session.metadata.path);
+            }
+        }
+        const homeDir = selectedMachine?.metadata?.homeDir;
+        return Array.from(paths).sort().map(p => ({
+            key: p,
+            label: formatPathRelativeToHome(p, homeDir),
+        }));
+    }, [selectedMachineId, sessions, selectedMachine]);
+
+    const [savedProjects, setSavedProjects] = useLocalSettingMutable('savedProjects');
+    const savedProjectItems = React.useMemo<PickerItem[]>(() => (
+        savedProjects.map((p) => ({
+            key: p.path,
+            label: p.name,
+            subtitle: formatPathRelativeToHome(p.path, selectedHomeDir),
+        }))
+    ), [savedProjects, selectedHomeDir]);
+
+    const handleToggleSaved = React.useCallback((path: string, name: string) => {
+        const normalizedTarget = normalizePathForComparison(path, selectedHomeDir);
+        const alreadySaved = savedProjects.some(
+            (p) => normalizePathForComparison(p.path, selectedHomeDir) === normalizedTarget,
+        );
+        if (alreadySaved) {
+            setSavedProjects(savedProjects.filter(
+                (p) => normalizePathForComparison(p.path, selectedHomeDir) !== normalizedTarget,
+            ));
+        } else {
+            setSavedProjects([...savedProjects, { name, path }]);
+        }
+    }, [savedProjects, setSavedProjects, selectedHomeDir]);
+
+    // Auto-select first path when machine changes
+    React.useEffect(() => {
+        if (!selectedMachineId || selectedPath !== null) {
+            return;
+        }
+
+        const firstProject = pathItems.find((p) => p.label !== '~');
+        setSelectedPath(firstProject?.label ?? pathItems[0]?.label ?? '~');
+    }, [selectedMachineId, pathItems, selectedPath, setSelectedPath]);
+
+    const resolvedSelectedPath = React.useMemo(() => {
+        return normalizePathForComparison(selectedPath, selectedHomeDir);
+    }, [selectedHomeDir, selectedPath]);
+
+    const [debouncedResolvedSelectedPath, setDebouncedResolvedSelectedPath] = React.useState<string | null>(resolvedSelectedPath);
+
+    React.useEffect(() => {
+        if (!resolvedSelectedPath) {
+            setDebouncedResolvedSelectedPath(null);
+            return;
+        }
+
+        const timeout = setTimeout(() => {
+            setDebouncedResolvedSelectedPath(resolvedSelectedPath);
+        }, WORKTREE_PATH_DEBOUNCE_MS);
+
+        return () => clearTimeout(timeout);
+    }, [resolvedSelectedPath]);
+
+    // Fetch existing worktrees from the selected machine/path
+    const [worktreeItems, setWorktreeItems] = React.useState<PickerItem[]>([]);
+    React.useEffect(() => {
+        if (!selectedMachineId || !debouncedResolvedSelectedPath) {
+            setWorktreeItems([]);
+            return;
+        }
+        if (!selectedMachine || !isMachineOnline(selectedMachine)) {
+            setWorktreeItems([]);
+            return;
+        }
+        let cancelled = false;
+        listWorktrees(selectedMachineId, debouncedResolvedSelectedPath).then(worktrees => {
+            if (cancelled) return;
+            setWorktreeItems(worktrees.map(wt => ({
+                key: wt.path,
+                label: wt.branch,
+                subtitle: wt.path,
+            })));
+        });
+        return () => { cancelled = true; };
+    }, [debouncedResolvedSelectedPath, selectedMachineId, selectedMachine]);
+
+    React.useEffect(() => {
+        if (worktreeKey === '__none__' || worktreeKey === '__new__') {
+            return;
+        }
+
+        if (!worktreeItems.some((item) => item.key === worktreeKey)) {
+            setWorktreeKey('__none__');
+        }
+    }, [worktreeItems, worktreeKey]);
+
+    // Filter available agents based on CLI availability from machine metadata
+    const availableAgents = React.useMemo(() => {
+        const availability = selectedMachine?.metadata?.cliAvailability;
+        if (!availability) return ALL_AGENTS;
+        return ALL_AGENTS.filter(a => availability[a.key === 'kimi' ? 'claude' : a.key]);
+    }, [selectedMachine]);
+
+    // If current agent not available on this machine, switch to first available
+    React.useEffect(() => {
+        if (availableAgents.length > 0 && !availableAgents.find(a => a.key === selectedAgent)) {
+            setSelectedAgent(availableAgents[0].key);
+        }
+    }, [availableAgents, selectedAgent, setSelectedAgent]);
+
+    // Derive options from agent type
+    const permissionModes = React.useMemo<PermissionMode[]>(
+        () => getHardcodedPermissionModes(selectedAgent, t),
+        [selectedAgent],
+    );
+    const modelModes = React.useMemo<ModelMode[]>(
+        () => getHardcodedModelModes(selectedAgent, t),
+        [selectedAgent],
+    );
+
+    const currentModel = modelModes[modelIndex] ?? modelModes[0];
+    const currentModelKey = currentModel?.key ?? 'default';
+
+    const effortLevels = React.useMemo<EffortLevel[]>(
+        () => getEffortLevelsForModel(selectedAgent, currentModelKey),
+        [selectedAgent, currentModelKey],
+    );
+    const effectiveAgentDefaults = React.useMemo(() => (
+        resolveAgentDefaultConfig(agentDefaultOverrides, selectedAgent)
+    ), [agentDefaultOverrides, selectedAgent]);
+
+    const supportsWorktree = getSupportsWorktree(selectedAgent);
+    const showModel = modelModes.length > 1;
+    const showEffort = effortLevels.length > 0;
+    const showPermission = permissionModes.length > 1;
+
+    // Reset indices when agent/default settings change.
+    React.useEffect(() => {
+        setPermissionIndex(findPreferredModeIndex(permissionModes, [
+            draft.permissionMode,
+            effectiveAgentDefaults.permissionMode,
+        ]));
+
+        setModelIndex(findPreferredModeIndex(modelModes, [
+            draft.modelMode,
+            effectiveAgentDefaults.modelMode,
+        ]));
+
+        if (!supportsWorktree) setWorktreeKey('__none__');
+    }, [
+        permissionModes,
+        modelModes,
+        supportsWorktree,
+        draft.permissionMode,
+        draft.modelMode,
+        effectiveAgentDefaults.permissionMode,
+        effectiveAgentDefaults.modelMode,
+    ]);
+
+    // Reset effort when model changes
+    React.useEffect(() => {
+        if (effortLevels.length === 0) {
+            setEffortIndex(0);
+            return;
+        }
+        setEffortIndex(findPreferredModeIndex(effortLevels, [
+            draft.effortLevel,
+            effectiveAgentDefaults.effortLevel,
+        ]));
+    }, [draft.effortLevel, effectiveAgentDefaults.effortLevel, currentModelKey, effortLevels]);
+
+    // The reference keeps the context controls visible while the keyboard is
+    // open. Preserve that on mobile and let users collapse them explicitly.
+    const isDesktop = Platform.OS === 'web' || isRunningOnMac();
+
+    const toggleConfig = React.useCallback(() => {
+        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+        setActivePicker(null);
+        setIsConfigExpanded(v => !v);
+    }, []);
+
+    const cancelPendingPickerOpen = React.useCallback(() => {
+        pendingPickerRef.current = null;
+        pickerKeyboardSubscriptionRef.current?.remove();
+        pickerKeyboardSubscriptionRef.current = null;
+        if (pickerOpenTimerRef.current) {
+            clearTimeout(pickerOpenTimerRef.current);
+            pickerOpenTimerRef.current = null;
+        }
+    }, []);
+
+    React.useEffect(() => cancelPendingPickerOpen, [cancelPendingPickerOpen]);
+
+    React.useEffect(() => {
+        setNativePickerMeasuredHeight(null);
+    }, [activePicker, composerSettingsPage]);
+
+    const togglePicker = React.useCallback((type: PickerType) => {
+        if (activePicker === type || pendingPickerRef.current === type) {
+            cancelPendingPickerOpen();
+            setActivePicker(null);
+            return;
+        }
+
+        cancelPendingPickerOpen();
+        setActivePicker(null);
+        if (isDesktop || !Keyboard.isVisible()) {
+            setActivePicker(type);
+            return;
+        }
+
+        pendingPickerRef.current = type;
+        const finishOpening = () => {
+            const nextPicker = pendingPickerRef.current;
+            cancelPendingPickerOpen();
+            if (nextPicker) {
+                setActivePicker(nextPicker);
+            }
+        };
+        pickerKeyboardSubscriptionRef.current = Keyboard.addListener('keyboardDidHide', finishOpening);
+        pickerOpenTimerRef.current = setTimeout(finishOpening, 420);
+        composerInputRef.current?.blur();
+        Keyboard.dismiss();
+    }, [activePicker, cancelPendingPickerOpen, isDesktop]);
+
+    const isOffline = selectedMachine ? !isMachineOnline(selectedMachine) : false;
+    const agent = availableAgents.find(a => a.key === selectedAgent) ?? ALL_AGENTS[0];
+    const currentPermission = permissionModes[permissionIndex] ?? permissionModes[0];
+    const currentEffort = effortLevels[effortIndex] ?? effortLevels[0];
+    const permissionStyle = currentPermission?.key !== 'default' ? getPermissionStyle(currentPermission.key, theme.colors.permission) : null;
+    const composerSettingsItems = React.useMemo(() => {
+        const items: Array<{
+            key: ComposerSettingPickerType;
+            label: string;
+            value: string;
+            icon: keyof typeof Ionicons.glyphMap;
+        }> = [];
+
+        if (showPermission && currentPermission) {
+            items.push({
+                key: 'permission',
+                label: selectedAgent === 'codex'
+                    ? t('agentInput.codexPermissionMode.title')
+                    : t('agentInput.permissionMode.title'),
+                value: currentPermission.name,
+                icon: permissionStyle?.icon ?? 'shield-outline',
+            });
+        }
+        if (showModel && currentModel) {
+            items.push({
+                key: 'model',
+                label: t('agentInput.model.title'),
+                value: currentModel.name,
+                icon: 'cube-outline',
+            });
+        }
+        if (showEffort && currentEffort) {
+            items.push({
+                key: 'effort',
+                label: t('agentInput.effort.title'),
+                value: currentEffort.name,
+                icon: 'speedometer-outline',
+            });
+        }
+
+        return items;
+    }, [currentEffort, currentModel, currentPermission, permissionStyle?.icon, selectedAgent, showEffort, showModel, showPermission]);
+
+    // Display values
+    const machineName = selectedMachine ? getMachineName(selectedMachine) : t('newSession.selectMachine');
+    const relativePath = trimPathInput(selectedPath)
+        ? formatPathRelativeToHome(trimPathInput(selectedPath), selectedHomeDir)
+        : '~';
+    const pathName = relativePath === '~' ? (selectedHomeDir || '~') : relativePath;
+    const worktreeLabel = worktreeKey === '__none__'
+        ? t('newSession.noWorktree')
+        : worktreeKey === '__new__'
+            ? t('newSession.newWorktree')
+            : worktreeItems.find(wt => wt.key === worktreeKey)?.label || worktreeKey;
+
+    // Picker data derived from active picker type
+    const pickerData = React.useMemo(() => {
+        switch (activePicker) {
+            case 'machine':
+                return { title: t('newSession.pickerMachine'), items: machineItems, selectedKey: selectedMachineId, searchPlaceholder: 'search machines...' };
+            case 'worktree':
+                return { title: t('newSession.pickerWorktree'), fixedItems: worktreeFixedItems(), items: worktreeItems, selectedKey: worktreeKey, searchPlaceholder: 'search worktrees...' };
+            case 'agent':
+                return { title: t('newSession.pickerAgent'), items: getAgentPickerItems(availableAgents), selectedKey: selectedAgent, searchPlaceholder: 'search agents...' };
+            case 'model':
+                return { title: t('newSession.pickerModel'), items: getModePickerItems(modelModes), selectedKey: currentModelKey, searchPlaceholder: 'search models...' };
+            case 'effort':
+                return { title: t('newSession.pickerEffort'), items: getModePickerItems(effortLevels), selectedKey: currentEffort?.key ?? null, searchPlaceholder: 'search efforts...' };
+            case 'permission':
+                return { title: 'Permissions', items: getModePickerItems(permissionModes), selectedKey: currentPermission?.key ?? null, searchPlaceholder: 'search permissions...' };
+            case 'tab':
+                return { title: t('newSession.pickerTab'), items: tabItems, selectedKey: targetTabId, searchPlaceholder: 'search tabs...' };
+            default:
+                return null;
+        }
+    }, [
+        activePicker,
+        availableAgents,
+        currentEffort?.key,
+        currentModelKey,
+        currentPermission?.key,
+        effortLevels,
+        machineItems,
+        modelModes,
+        permissionModes,
+        selectedAgent,
+        selectedMachineId,
+        tabItems,
+        targetTabId,
+        worktreeKey,
+        worktreeItems,
+    ]);
+
+    const composerSettingsPickerData = React.useMemo(() => {
+        switch (composerSettingsPage) {
+            case 'model':
+                return {
+                    title: t('agentInput.model.title'),
+                    items: getModePickerItems(modelModes),
+                    selectedKey: currentModelKey,
+                };
+            case 'effort':
+                return {
+                    title: t('agentInput.effort.title'),
+                    items: getModePickerItems(effortLevels),
+                    selectedKey: currentEffort?.key ?? null,
+                };
+            case 'permission':
+                return {
+                    title: selectedAgent === 'codex'
+                        ? t('agentInput.codexPermissionMode.title')
+                        : t('agentInput.permissionMode.title'),
+                    items: getModePickerItems(permissionModes),
+                    selectedKey: currentPermission?.key ?? null,
+                };
+            default:
+                return null;
+        }
+    }, [composerSettingsPage, currentEffort?.key, currentModelKey, currentPermission?.key, effortLevels, modelModes, permissionModes, selectedAgent]);
+
+    const handlePickerSelect = React.useCallback((key: string) => {
+        switch (activePicker) {
+            case 'machine':
+                setSelectedMachineId(key);
+                break;
+            case 'tab':
+                setTargetTabId(key);
+                break;
+            case 'worktree':
+                setWorktreeKey(key);
+                break;
+            case 'agent':
+                if (availableAgents.some((candidate) => candidate.key === key)) {
+                    setSelectedAgent(key as NewSessionAgentType);
+                }
+                break;
+            case 'model': {
+                const next = modelModes.findIndex((mode) => mode.key === key);
+                if (next >= 0) {
+                    setModelIndex(next);
+                    draft.setModelMode(modelModes[next]?.key ?? 'default');
+                }
+                break;
+            }
+            case 'effort': {
+                const next = effortLevels.findIndex((level) => level.key === key);
+                if (next >= 0) {
+                    setEffortIndex(next);
+                    draft.setEffortLevel(effortLevels[next]?.key ?? key);
+                }
+                break;
+            }
+            case 'permission': {
+                const next = permissionModes.findIndex((mode) => mode.key === key);
+                if (next >= 0) {
+                    setPermissionIndex(next);
+                    draft.setPermissionMode(permissionModes[next]?.key ?? 'default');
+                }
+                break;
+            }
+        }
+        setActivePicker(null);
+    }, [
+        activePicker,
+        availableAgents,
+        draft.setEffortLevel,
+        draft.setModelMode,
+        draft.setPermissionMode,
+        effortLevels,
+        modelModes,
+        permissionModes,
+        setSelectedAgent,
+        setSelectedMachineId,
+        setWorktreeKey,
+    ]);
+
+    const handleComposerSettingsPickerSelect = React.useCallback((key: string) => {
+        switch (composerSettingsPage) {
+            case 'model': {
+                const next = modelModes.findIndex((mode) => mode.key === key);
+                if (next >= 0) {
+                    setModelIndex(next);
+                    draft.setModelMode(modelModes[next]?.key ?? 'default');
+                }
+                break;
+            }
+            case 'effort': {
+                const next = effortLevels.findIndex((level) => level.key === key);
+                if (next >= 0) {
+                    setEffortIndex(next);
+                    draft.setEffortLevel(effortLevels[next]?.key ?? key);
+                }
+                break;
+            }
+            case 'permission': {
+                const next = permissionModes.findIndex((mode) => mode.key === key);
+                if (next >= 0) {
+                    setPermissionIndex(next);
+                    draft.setPermissionMode(permissionModes[next]?.key ?? 'default');
+                }
+                break;
+            }
+        }
+        setNativePickerMeasuredHeight(null);
+        setComposerSettingsPage(null);
+    }, [composerSettingsPage, draft.setEffortLevel, draft.setModelMode, draft.setPermissionMode, effortLevels, modelModes, permissionModes]);
+
+    // Spawn session handler
+    const handleSend = React.useCallback(async (approvedNewDirectoryCreation: boolean = false) => {
+        if (!selectedMachineId || !selectedMachine) {
+            Modal.alert(t('common.error'), 'Please select a machine');
+            return;
+        }
+        if (!isMachineOnline(selectedMachine)) {
+            Modal.alert(t('common.error'), 'Machine is offline');
+            return;
+        }
+
+        hapticsLight();
+        setIsSpawning(true);
+        try {
+            const pathToUse = trimPathInput(selectedPath) || '~';
+            const absolutePath = resolveAbsolutePath(pathToUse, selectedMachine.metadata?.homeDir);
+
+            // Handle worktree selection
+            let spawnDirectory = absolutePath;
+            if (worktreeKey === '__new__') {
+                const worktreeResult = await createWorktree(selectedMachineId, absolutePath);
+                if (!worktreeResult.success) {
+                    Modal.alert(t('common.error'), worktreeResult.error || 'Failed to create worktree');
+                    return;
+                }
+                spawnDirectory = worktreeResult.worktreePath;
+            } else if (worktreeKey !== '__none__') {
+                // Existing worktree — use its path directly
+                spawnDirectory = worktreeKey;
+            }
+
+            if ((Platform.OS === 'web' || isRunningOnMac()) && targetTabId === '__new__' && worktreeKey !== '__new__') {
+                const permissionPick = selectedAgent === 'codex' || currentPermission.key !== 'default' ? currentPermission.key : undefined;
+                const modelPick = currentModelKey !== 'default' ? currentModelKey : undefined;
+                const modesPatch: SessionAgentModesPatch = {};
+                if (currentPermission.key !== effectiveAgentDefaults.permissionMode) modesPatch.permissionMode = currentPermission.key;
+                if (currentModelKey !== effectiveAgentDefaults.modelMode) modesPatch.modelMode = currentModelKey;
+                const effortKey = currentEffort?.key ?? null;
+                if (effortKey !== effectiveAgentDefaults.effortLevel && effortKey !== null) modesPatch.effortLevel = effortKey;
+                const draftNow = useNewSessionDraft.getState();
+                const launchPrompt = draftNow.input.trim();
+                const launchAttachments = draftNow.attachments;
+                draftNow.setInput('');
+                draftNow.setAttachments([]);
+                startAgentInNewTab({
+                    machineId: selectedMachineId,
+                    directory: spawnDirectory,
+                    agent: selectedAgent,
+                    launch: {
+                        ...(approvedNewDirectoryCreation ? { approvedNewDirectoryCreation: true } : {}),
+                        ...(permissionPick ? { permissionMode: permissionPick } : {}),
+                        ...(modelPick ? { modelMode: modelPick } : {}),
+                        ...(currentEffort?.key ? { effortLevel: currentEffort.key } : {}),
+                        modesPatch,
+                        prompt: launchPrompt,
+                        attachments: launchAttachments,
+                    },
+                });
+                router.replace('/');
+                return;
+            }
+
+            const result = await machineSpawnNewSession({
+                machineId: selectedMachineId,
+                directory: spawnDirectory,
+                approvedNewDirectoryCreation,
+                agent: selectedAgent,
+                // For codex, 'default' is a concrete ask-first mode (the codex
+                // launch default is yolo) — it must be forwarded. For other
+                // agents 'default' is the ambient no-override value.
+                permissionMode: selectedAgent === 'codex' || currentPermission.key !== 'default' ? currentPermission.key : undefined,
+                modelMode: currentModelKey !== 'default' ? currentModelKey : undefined,
+                effortLevel: currentEffort?.key,
+            });
+
+            switch (result.type) {
+                case 'success':
+                    usePanesStore.getState().claimSession(result.sessionId);
+                    await sync.refreshSessions();
+
+                    //
+                    if (targetTabId !== '__new__') {
+                        usePanesStore.getState().addPaneToTab(targetTabId, result.sessionId);
+                    } else {
+                        usePanesStore.getState().newTab(result.sessionId);
+                    }
+
+                    // Store only per-session overrides. Matching the effective
+                    // default stays null so future code default changes apply.
+                    const permissionOverride = currentPermission.key === effectiveAgentDefaults.permissionMode
+                        ? null
+                        : currentPermission.key;
+                    const modelOverride = currentModelKey === effectiveAgentDefaults.modelMode
+                        ? null
+                        : currentModelKey;
+                    const currentEffortKey = currentEffort?.key ?? null;
+                    const effortOverride = currentEffortKey === effectiveAgentDefaults.effortLevel
+                        ? null
+                        : currentEffortKey;
+                    // Mode picks sync via session metadata (#1492). Nothing to
+                    // push when they match the defaults — a fresh session has
+                    // no picks in its metadata yet.
+                    const modesPatch: SessionAgentModesPatch = {};
+                    if (permissionOverride !== null) modesPatch.permissionMode = permissionOverride;
+                    if (modelOverride !== null) modesPatch.modelMode = modelOverride;
+                    if (effortOverride !== null) modesPatch.effortLevel = effortOverride;
+                    if (Object.keys(modesPatch).length > 0) {
+                        sessionSetAgentModes(result.sessionId, modesPatch);
+                    }
+
+                    // Pull live prompt and clear it. We read via getState() so this
+                    // callback doesn't have to subscribe to `input` (which would
+                    // re-render the screen on every keystroke).
+                    const draftState = useNewSessionDraft.getState();
+                    const trimmedPrompt = draftState.input.trim();
+                    const attachments = draftState.attachments;
+                    draftState.setInput('');
+                    draftState.setAttachments([]);
+
+                    // Send initial message if provided
+                    if (trimmedPrompt || attachments.length > 0) {
+                        await sync.sendMessage(result.sessionId, trimmedPrompt, { source: 'new_session', attachments });
+                    }
+
+                    router.back();
+                    navigateToSession(result.sessionId);
+                    break;
+                case 'requestToApproveDirectoryCreation': {
+                    const approved = await Modal.confirm(
+                        'Create Directory?',
+                        `The directory '${result.directory}' does not exist. Would you like to create it?`,
+                        { cancelText: t('common.cancel'), confirmText: t('common.create') },
+                    );
+                    if (approved) {
+                        await handleSend(true);
+                    }
+                    break;
+                }
+                case 'error':
+                    Modal.alert(t('common.error'), result.errorMessage);
+                    break;
+            }
+        } catch (error) {
+            const errorMessage = error instanceof Error
+                ? error.message
+                : 'Failed to start session';
+            Modal.alert(t('common.error'), errorMessage);
+        } finally {
+            setIsSpawning(false);
+        }
+    }, [selectedMachineId, selectedMachine, selectedPath, selectedAgent, router, navigateToSession, currentPermission.key, currentModelKey, currentEffort?.key, effectiveAgentDefaults.permissionMode, effectiveAgentDefaults.modelMode, effectiveAgentDefaults.effortLevel, worktreeKey, targetTabId]);
+
+    const canSend = selectedMachineId && selectedMachine && isMachineOnline(selectedMachine) && !isSpawning;
+    React.useEffect(() => {
+        if (
+            autoSubmit !== '1'
+            || autoSubmitStartedRef.current
+            || !canSend
+            || (
+                !useNewSessionDraft.getState().input.trim()
+                && useNewSessionDraft.getState().attachments.length === 0
+            )
+        ) {
+            return;
+        }
+        const timeout = setTimeout(() => {
+            if (autoSubmitStartedRef.current) return;
+            autoSubmitStartedRef.current = true;
+            void handleSend();
+        }, 180);
+        return () => clearTimeout(timeout);
+    }, [autoSubmit, canSend, handleSend]);
+
+    const sidebarLayout = getNewSessionSidebarLayout({
+        platform: Platform.OS,
+        isMac: isRunningOnMac(),
+        fileDiffsSidebarEnabled,
+        zenMode,
+        windowWidth,
+    });
+    const isNativeMobile = !isDesktop;
+    React.useLayoutEffect(() => {
+        navigation.setOptions({ headerShown: !sidebarLayout.showSidebar && !isNativeMobile });
+        return () => navigation.setOptions({ headerShown: true });
+    }, [isNativeMobile, navigation, sidebarLayout.showSidebar]);
+
+    // Handle Enter/Cmd+Enter to send on web
+    const handleKeyPress = React.useCallback((event: KeyPressEvent): boolean => {
+        if (Platform.OS === 'web' && event.key === 'Enter' && !event.shiftKey && agentInputEnterToSend) {
+            if (canSend) {
+                handleSend();
+                return true;
+            }
+        }
+        return false;
+    }, [agentInputEnterToSend, canSend, handleSend]);
+
+    // Auto-focus the text input when the composer mounts
+    React.useEffect(() => {
+        if (isNativeMobile) {
+            return;
+        }
+        const timeout = setTimeout(() => {
+            composerInputRef.current?.focus();
+        }, 100);
+        return () => clearTimeout(timeout);
+    }, [isNativeMobile]);
+
+    const renderActivePickerPopover = React.useCallback((type: PickerType) => {
+        if (Platform.OS !== 'web' || activePicker !== type) {
+            return null;
+        }
+
+        const content = type === 'path' ? (
+            <PathPickerContent
+                title="Project"
+                items={pathItems}
+                savedItems={savedProjectItems}
+                value={selectedPath}
+                homeDir={selectedHomeDir}
+                onChangeValue={setSelectedPath}
+                onToggleSaved={handleToggleSaved}
+                onDone={() => setActivePicker(null)}
+                embedded={sidebarLayout.showSidebar}
+            />
+        ) : pickerData ? (
+            <PickerContent
+                {...pickerData}
+                onSelect={handlePickerSelect}
+                embedded={sidebarLayout.showSidebar}
+            />
+        ) : null;
+
+        return (
+            <View style={[
+                styles.popover,
+                sidebarLayout.showSidebar
+                    ? styles.sidebarPopover
+                    : { backgroundColor: theme.colors.surfaceHighest },
+            ]}>
+                {content}
+            </View>
+        );
+    }, [
+        activePicker,
+        handlePickerSelect,
+        handleToggleSaved,
+        pathItems,
+        pickerData,
+        savedProjectItems,
+        selectedHomeDir,
+        selectedPath,
+        setSelectedPath,
+        sidebarLayout.showSidebar,
+        theme.colors.surfaceHighest,
+    ]);
+
+    const nativePickerContent = activePicker === 'settings' ? (
+        composerSettingsPage && composerSettingsPickerData ? (
+            <ComposerSettingsPickerContent
+                {...composerSettingsPickerData}
+                onBack={() => {
+                    setNativePickerMeasuredHeight(null);
+                    setComposerSettingsPage(null);
+                }}
+                onSelect={handleComposerSettingsPickerSelect}
+            />
+        ) : (
+            <ComposerSettingsContent
+                items={composerSettingsItems}
+                onSelect={(page) => {
+                    setNativePickerMeasuredHeight(null);
+                    setComposerSettingsPage(page);
+                }}
+            />
+        )
+    ) : activePicker === 'path' ? (
+        <PathPickerContent
+            title="Project"
+            items={pathItems}
+            savedItems={savedProjectItems}
+            value={selectedPath}
+            homeDir={selectedHomeDir}
+            onChangeValue={setSelectedPath}
+            onToggleSaved={handleToggleSaved}
+            onDone={() => setActivePicker(null)}
+            embedded
+        />
+    ) : pickerData ? (
+        <PickerContent
+            {...pickerData}
+            onSelect={handlePickerSelect}
+            embedded
+        />
+    ) : null;
+
+    const nativeComposerPickerEstimatedHeight = React.useMemo(() => {
+        if (activePicker === 'settings' && composerSettingsPage && composerSettingsPickerData) {
+            const optionCount = composerSettingsPickerData.items.length;
+            return Math.min(
+                NATIVE_PICKER_ESTIMATED_HEIGHT,
+                66 + optionCount * 40,
+            );
+        }
+        if (activePicker === 'settings') {
+            return Math.min(
+                NATIVE_PICKER_ESTIMATED_HEIGHT,
+                48 + composerSettingsItems.length * 46,
+            );
+        }
+        if (
+            activePicker === 'agent'
+            || activePicker === 'model'
+            || activePicker === 'effort'
+            || activePicker === 'permission'
+        ) {
+            const optionCount = (pickerData?.items.length ?? 0) + (pickerData?.fixedItems?.length ?? 0);
+            const searchHeight = optionCount > 4 ? 44 : 0;
+            return Math.min(
+                NATIVE_PICKER_ESTIMATED_HEIGHT,
+                24 + optionCount * 40 + searchHeight,
+            );
+        }
+        return NATIVE_PICKER_ESTIMATED_HEIGHT;
+    }, [activePicker, composerSettingsItems.length, composerSettingsPage, composerSettingsPickerData, pickerData]);
+
+    const nativePickerTop = React.useMemo(() => {
+        if (!activePicker) {
+            return 0;
+        }
+        const headerBottom = safeArea.top + MOBILE_GLASS_HEADER_HEIGHT;
+        const composerTop = windowHeight - safeArea.bottom - mobileComposerHeight;
+        if (
+            activePicker === 'settings'
+            || activePicker === 'agent'
+            || activePicker === 'model'
+            || activePicker === 'effort'
+            || activePicker === 'permission'
+        ) {
+            const pickerHeight = nativePickerMeasuredHeight ?? nativeComposerPickerEstimatedHeight;
+            return Math.max(headerBottom + 12, composerTop - pickerHeight - 10);
+        }
+        if (mobileConfigHeight > 0) {
+            const pickerHeight = nativePickerMeasuredHeight ?? NATIVE_PICKER_ESTIMATED_HEIGHT;
+            const configTop = composerTop - 12 - mobileConfigHeight;
+            const rowTop = configTop + NATIVE_PICKER_TOP[activePicker] - 48;
+            return Math.max(headerBottom + 12, rowTop - pickerHeight - 8);
+        }
+        const anchorY = headerBottom + 20 + NATIVE_PICKER_TOP[activePicker];
+        const belowTop = anchorY + 8;
+        if (belowTop + NATIVE_PICKER_ESTIMATED_HEIGHT <= composerTop - 12) {
+            return belowTop;
+        }
+        return Math.max(
+            headerBottom + 12,
+            anchorY - NATIVE_PICKER_ESTIMATED_HEIGHT - 8,
+        );
+    }, [activePicker, mobileComposerHeight, mobileConfigHeight, nativeComposerPickerEstimatedHeight, nativePickerMeasuredHeight, safeArea.bottom, safeArea.top, windowHeight]);
+
+    const configContent = (
+        <>
+            <View style={[
+                styles.configBox,
+                activePicker && styles.configBoxWithPopover,
+                sidebarLayout.showSidebar && styles.sidebarConfigBox,
+                isNativeMobile && styles.mobileConfigBox,
+            ]}>
+                {sidebarLayout.showSidebar || isConfigExpanded ? (
+                    <>
+                        <View style={styles.configRowWithToggle}>
+                            <BubblePressable
+                                style={(p) => [
+                                    styles.configRow,
+                                    { flex: 1 },
+                                    p.pressed && styles.configRowPressed,
+                                ]}
+                                onPress={() => togglePicker('machine')}
+                            >
+                                <Ionicons name="desktop-outline" size={15} color={theme.colors.textSecondary} />
+                                <Text style={[styles.configLabel, styles.configValueText]} numberOfLines={1}>
+                                    {machineName}
+                                </Text>
+                                <Ionicons name="chevron-down" size={13} color={theme.colors.textSecondary} />
+                            </BubblePressable>
+                            {!sidebarLayout.showSidebar && !isNativeMobile && (
+                                <BubblePressable
+                                    onPress={toggleConfig}
+                                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                    style={(p) => [styles.collapseToggle, p.pressed && styles.configRowPressed]}
+                                >
+                                    <Ionicons name="remove-outline" size={theme.iconSize.medium} color={theme.colors.textSecondary} />
+                                </BubblePressable>
+                            )}
+                        </View>
+                        {renderActivePickerPopover('machine')}
+
+                        <BubblePressable
+                            style={(p) => [styles.configRow, p.pressed && styles.configRowPressed]}
+                            onPress={() => togglePicker('tab')}
+                        >
+                            <Ionicons name="albums-outline" size={15} color={theme.colors.textSecondary} />
+                            <Text style={[styles.configLabel, styles.configValueText]} numberOfLines={1}>
+                                {targetTabLabel}
+                            </Text>
+                            <Ionicons name="chevron-down" size={13} color={theme.colors.textSecondary} />
+                        </BubblePressable>
+                        {renderActivePickerPopover('tab')}
+
+                        {isOffline && (
+                            <View style={styles.offlineHelp}>
+                                <Ionicons name="cloud-offline-outline" size={14} color={theme.colors.status.disconnected} />
+                                <View style={{ flex: 1 }}>
+                                    <Text style={[styles.offlineHelpTitle, { color: theme.colors.status.disconnected }]}>
+                                        {t('newSession.machineOffline')}
+                                    </Text>
+                                    <Text style={[styles.offlineHelpText, { color: theme.colors.textSecondary }]}>
+                                        {t('machine.offlineHelp')}
+                                        {'\n'}{t('newSession.switchMachinesHint')}
+                                    </Text>
+                                </View>
+                            </View>
+                        )}
+
+                        <View style={{ opacity: isOffline ? 0.4 : 1 }} pointerEvents={isOffline ? 'none' : 'auto'}>
+                            <BubblePressable
+                                style={(p) => [styles.configRow, p.pressed && styles.configRowPressed]}
+                                onPress={() => togglePicker('path')}
+                            >
+                                <Ionicons name="folder-outline" size={15} color={theme.colors.textSecondary} />
+                                <Text style={[styles.configLabel, styles.configValueText, styles.configPathText]} numberOfLines={1} ellipsizeMode="middle">
+                                    {pathName}
+                                </Text>
+                                <Ionicons name="chevron-down" size={13} color={theme.colors.textSecondary} />
+                            </BubblePressable>
+                            {renderActivePickerPopover('path')}
+
+                            {!isNativeMobile && (
+                                <>
+                                    <View style={styles.configRow}>
+                                        <BubblePressable
+                                            onPress={() => togglePicker('agent')}
+                                            style={(p) => [styles.configInlineField, p.pressed && styles.configRowPressed]}
+                                        >
+                                            <RNImage
+                                                source={agentIcons[agent.key]}
+                                                style={[styles.agentIcon, { tintColor: theme.colors.textSecondary }]}
+                                                resizeMode="contain"
+                                            />
+                                            <Text style={[styles.configLabel, styles.configInlineText]} numberOfLines={1}>
+                                                {agent.label}
+                                            </Text>
+                                            <Ionicons name="chevron-down" size={12} color={theme.colors.textSecondary} />
+                                        </BubblePressable>
+
+                                        {showModel && (
+                                            <>
+                                                <Text style={[styles.configLabel, { color: theme.colors.textSecondary }]}>·</Text>
+                                                <BubblePressable onPress={() => togglePicker('model')} style={(p) => [styles.configInlineField, p.pressed && styles.configRowPressed]}>
+                                                    <Text style={[styles.configLabel, styles.configInlineText, { color: theme.colors.textSecondary }]} numberOfLines={1}>
+                                                        {currentModel.name}
+                                                    </Text>
+                                                    <Ionicons name="chevron-down" size={12} color={theme.colors.textSecondary} />
+                                                </BubblePressable>
+                                            </>
+                                        )}
+
+                                        {showEffort && (
+                                            <>
+                                                <Text style={[styles.configLabel, { color: theme.colors.textSecondary }]}>·</Text>
+                                                <BubblePressable onPress={() => togglePicker('effort')} style={(p) => [styles.configInlineField, p.pressed && styles.configRowPressed]}>
+                                                    <Text style={[styles.configLabel, styles.configInlineText, { color: theme.colors.textSecondary }]} numberOfLines={1}>
+                                                        {currentEffort?.name}
+                                                    </Text>
+                                                    <Ionicons name="chevron-down" size={12} color={theme.colors.textSecondary} />
+                                                </BubblePressable>
+                                            </>
+                                        )}
+                                    </View>
+                                    {renderActivePickerPopover('agent')}
+                                    {renderActivePickerPopover('model')}
+                                    {renderActivePickerPopover('effort')}
+
+                                    {showPermission && (
+                                        <BubblePressable
+                                            style={(p) => [styles.configRow, p.pressed && styles.configRowPressed]}
+                                            onPress={() => togglePicker('permission')}
+                                        >
+                                            <Ionicons
+                                                name={permissionStyle?.icon ?? 'shield-outline'}
+                                                size={15}
+                                                color={theme.colors.textSecondary}
+                                            />
+                                            <Text style={[styles.configLabel, styles.configValueText]} numberOfLines={1}>
+                                                {currentPermission?.name}
+                                            </Text>
+                                            <Ionicons name="chevron-down" size={13} color={theme.colors.textSecondary} />
+                                        </BubblePressable>
+                                    )}
+                                    {renderActivePickerPopover('permission')}
+                                </>
+                            )}
+
+                            {supportsWorktree && (
+                                <>
+                                    <BubblePressable
+                                        style={(p) => [styles.configRow, p.pressed && styles.configRowPressed]}
+                                        onPress={() => togglePicker('worktree')}
+                                    >
+                                        <MaterialCommunityIcons name="tree" size={15} color={theme.colors.textSecondary} />
+                                        <Text style={[styles.configLabel, styles.configValueText]} numberOfLines={1}>
+                                            {worktreeLabel}
+                                        </Text>
+                                        <Ionicons name="chevron-down" size={13} color={theme.colors.textSecondary} />
+                                    </BubblePressable>
+                                    {renderActivePickerPopover('worktree')}
+                                </>
+                            )}
+                        </View>
+                    </>
+                ) : (
+                    <>
+                        <View style={styles.configRowWithToggle}>
+                            <BubblePressable
+                                style={(p) => [styles.collapsedRow, { flex: 1 }, p.pressed && styles.configRowPressed]}
+                                onPress={() => togglePicker('path')}
+                            >
+                                <Ionicons name="folder-outline" size={15} color={theme.colors.textSecondary} />
+                                <Text style={[styles.configLabel, { flex: 1 }, styles.configPathText]} numberOfLines={1} ellipsizeMode="middle">
+                                    {pathName}
+                                </Text>
+                            </BubblePressable>
+                            <BubblePressable
+                                onPress={toggleConfig}
+                                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                                style={(p) => [styles.collapseToggle, p.pressed && styles.configRowPressed]}
+                            >
+                                <Ionicons name="chevron-down" size={16} color={theme.colors.textSecondary} />
+                            </BubblePressable>
+                        </View>
+                        {renderActivePickerPopover('path')}
+
+                        <View style={styles.collapsedIconsRow}>
+                            <BubblePressable
+                                onPress={() => togglePicker('machine')}
+                                hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
+                                style={(p) => [styles.collapsedIconButton, p.pressed && styles.configRowPressed]}
+                            >
+                                <Ionicons name="desktop-outline" size={14} color={isOffline ? theme.colors.status.disconnected : theme.colors.textSecondary} />
+                            </BubblePressable>
+
+                            <BubblePressable
+                                onPress={() => togglePicker('tab')}
+                                hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
+                                style={(p) => [styles.collapsedIconButton, p.pressed && styles.configRowPressed]}
+                            >
+                                <Ionicons name="albums-outline" size={14} color={theme.colors.textSecondary} />
+                            </BubblePressable>
+                            {renderActivePickerPopover('tab')}
+
+                            {!isNativeMobile && (
+                                <>
+                                    <BubblePressable
+                                        onPress={() => togglePicker('agent')}
+                                        hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
+                                        style={(p) => [styles.collapsedIconButton, p.pressed && styles.configRowPressed]}
+                                    >
+                                        <RNImage
+                                            source={agentIcons[agent.key]}
+                                            style={[styles.collapsedAgentIcon, { tintColor: theme.colors.textSecondary }]}
+                                            resizeMode="contain"
+                                        />
+                                    </BubblePressable>
+
+                                    {showPermission && (
+                                        <BubblePressable
+                                            onPress={() => togglePicker('permission')}
+                                            hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
+                                            style={(p) => [styles.collapsedIconButton, p.pressed && styles.configRowPressed]}
+                                        >
+                                            <Ionicons
+                                                name={permissionStyle?.icon ?? 'shield-outline'}
+                                                size={14}
+                                                color={permissionStyle?.color ?? theme.colors.textSecondary}
+                                            />
+                                        </BubblePressable>
+                                    )}
+                                </>
+                            )}
+
+                            {supportsWorktree && (
+                                <BubblePressable
+                                    onPress={() => togglePicker('worktree')}
+                                    hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
+                                    style={(p) => [styles.collapsedIconButton, p.pressed && styles.configRowPressed]}
+                                >
+                                    <MaterialCommunityIcons name="tree" size={14} color={theme.colors.textSecondary} />
+                                </BubblePressable>
+                            )}
+                        </View>
+                        {renderActivePickerPopover('machine')}
+                        {!isNativeMobile && renderActivePickerPopover('agent')}
+                        {!isNativeMobile && renderActivePickerPopover('permission')}
+                        {renderActivePickerPopover('worktree')}
+
+                        {isOffline && (
+                            <View style={styles.offlineHelp}>
+                                <Ionicons name="cloud-offline-outline" size={14} color={theme.colors.status.disconnected} />
+                                <View style={{ flex: 1 }}>
+                                    <Text style={[styles.offlineHelpTitle, { color: theme.colors.status.disconnected }]}>
+                                        {t('newSession.machineOffline')}
+                                    </Text>
+                                    <Text style={[styles.offlineHelpText, { color: theme.colors.textSecondary }]}>
+                                        {t('machine.offlineHelp')}
+                                        {'\n'}{t('newSession.switchMachinesHint')}
+                                    </Text>
+                                </View>
+                            </View>
+                        )}
+                    </>
+                )}
+            </View>
+        </>
+    );
+
+    const composerPlaceholder = selectedAgent === 'codex' ? 'Ask Codex' : `Ask ${agent.label}`;
+    const sendButtonIconColor = isNativeMobile
+        ? theme.colors.text
+        : theme.colors.button.primary.tint;
+    const sendButtonNode = (
+        <MobileGlassSurface
+            enabled={isNativeMobile}
+            interactive={!!canSend}
+            style={[
+                styles.sendButton,
+                isSpawning ? styles.sendButtonActive :
+                    canSend ? styles.sendButtonActive : styles.sendButtonInactive,
+                isNativeMobile && styles.mobileSendButton,
+                isNativeMobile && canSend && styles.mobileSendButtonActive,
+                isNativeMobile && !canSend && styles.mobileSendButtonInactive,
+            ]}
+        >
+            <Pressable
+                style={(pressedState) => [
+                    styles.sendButtonInner,
+                    pressedState.pressed && styles.sendButtonInnerPressed,
+                ]}
+                hitSlop={{ top: 5, bottom: 5, left: 5, right: 5 }}
+                disabled={!canSend}
+                onPress={() => handleSend()}
+                accessibilityRole="button"
+                accessibilityLabel="Send"
+            >
+                {isSpawning ? (
+                    <ActivityIndicator size="small" color={sendButtonIconColor} />
+                ) : (
+                    <Octicons
+                        name="arrow-up"
+                        size={isNativeMobile ? 18 : 16}
+                        color={sendButtonIconColor}
+                        style={[
+                            styles.sendButtonIcon,
+                            { marginTop: Platform.OS === 'web' ? 2 : 0 },
+                        ]}
+                    />
+                )}
+            </Pressable>
+        </MobileGlassSurface>
+    );
+
+    const composerNode = (
+        <MobileGlassSurface
+            enabled={isNativeMobile}
+            nativeEffect={isNativeMobile}
+            intensity={88}
+            onLayout={isNativeMobile
+                ? (event) => setMobileComposerHeight(event.nativeEvent.layout.height)
+                : undefined}
+            style={[styles.inputBox, isNativeMobile && styles.mobileInputBox]}
+        >
+            <View style={[styles.inputField, isNativeMobile && styles.mobileInputField]}>
+                <PromptInput
+                    ref={composerInputRef}
+                    compact={isNativeMobile}
+                    placeholder={isNativeMobile ? composerPlaceholder : 'What would you like to work on?'}
+                    onSubmitEditing={isNativeMobile
+                        ? () => composerInputRef.current?.blur()
+                        : undefined}
+                    onKeyPress={handleKeyPress}
+                />
+            </View>
+            <View style={[
+                styles.actionButtonsContainer,
+                isNativeMobile && styles.mobileActionButtonsContainer,
+            ]}>
+                {!isNativeMobile && <View style={styles.actionButtonsLeft} />}
+                {isNativeMobile && (
+                    <View style={styles.mobileComposerLeftControls}>
+                        <BubblePressable
+                            onPress={() => togglePicker('agent')}
+                            style={(pressedState) => [
+                                styles.composerAgentButton,
+                                activePicker === 'agent' && styles.composerControlActive,
+                                pressedState.pressed && styles.configRowPressed,
+                            ]}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Agent: ${agent.label}`}
+                        >
+                            <RNImage
+                                source={agentIcons[agent.key]}
+                                style={[styles.collapsedAgentIcon, { tintColor: theme.colors.textSecondary }]}
+                                resizeMode="contain"
+                            />
+                            <Text style={styles.composerAgentLabel} numberOfLines={1}>
+                                {agent.label}
+                            </Text>
+                            <Ionicons name="chevron-down" size={12} color={theme.colors.textSecondary} />
+                        </BubblePressable>
+                        {composerSettingsItems.length > 0 && (
+                            <BubblePressable
+                                onPress={() => {
+                                    if (activePicker !== 'settings') {
+                                        setComposerSettingsPage(null);
+                                    }
+                                    togglePicker('settings');
+                                }}
+                                hitSlop={6}
+                                style={(pressedState) => [
+                                    styles.composerActionButton,
+                                    activePicker === 'settings' && styles.composerControlActive,
+                                    pressedState.pressed && styles.configRowPressed,
+                                ]}
+                                accessibilityRole="button"
+                                accessibilityLabel={t('settings.title')}
+                            >
+                                <Ionicons name="settings-outline" size={18} color={theme.colors.textSecondary} />
+                            </BubblePressable>
+                        )}
+                    </View>
+                )}
+                {isNativeMobile && (
+                    <BubblePressable
+                        onPress={() => {
+                            composerInputRef.current?.focus();
+                        }}
+                        hitSlop={6}
+                        style={(pressedState) => [
+                            styles.composerActionButton,
+                            pressedState.pressed && styles.configRowPressed,
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityLabel="Voice input"
+                    >
+                        <Ionicons name="mic-outline" size={21} color={theme.colors.textSecondary} />
+                    </BubblePressable>
+                )}
+                {sendButtonNode}
+            </View>
+        </MobileGlassSurface>
+    );
+
+    return (
+        <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+            keyboardVerticalOffset={Platform.OS === 'ios' && !sidebarLayout.showSidebar && !isNativeMobile ? Constants.statusBarHeight + headerHeight : 0}
+            style={[
+                styles.container,
+                isNativeMobile && { backgroundColor: 'transparent' },
+            ]}
+        >
+            {isNativeMobile && (
+                <Header
+                    title={<Text style={styles.mobileHeaderTitle}>{t('newSession.title')}</Text>}
+                    headerLeft={() => (
+                        <Pressable
+                            onPress={() => router.back()}
+                            style={styles.mobileHeaderBackButton}
+                            hitSlop={8}
+                            accessibilityRole="button"
+                            accessibilityLabel={t('common.back')}
+                        >
+                            <Ionicons name="chevron-back" size={24} color={theme.colors.text} />
+                        </Pressable>
+                    )}
+                    headerLeftGlass
+                    headerShadowVisible={false}
+                    headerTransparent
+                />
+            )}
+
+            {isNativeMobile && activePicker && (
+                <AnimatedClickAwayBackdrop
+                    onPress={() => setActivePicker(null)}
+                    style={styles.nativePickerBackdrop}
+                />
+            )}
+
+            {sidebarLayout.showSidebar ? (
+                <View style={styles.desktopShell}>
+                    {Platform.OS === 'web' && activePicker && (
+                        <Pressable
+                            style={styles.clickAwayBackdrop}
+                            onPress={() => setActivePicker(null)}
+                        />
+                    )}
+                    <View style={styles.desktopMain}>
+                        <View style={styles.centeredComposerWrap}>
+                            <View style={styles.desktopPromptCluster}>
+                                <Text style={styles.desktopPromptTitle}>
+                                    {t('newSession.title')}
+                                </Text>
+                                <View style={styles.composerWidthWrap}>
+                                    {composerNode}
+                                </View>
+                                {SHOW_KEYBOARD_HINT && (
+                                    <View style={styles.kbdHintRow}>
+                                        <Kbd>↵</Kbd>
+                                        <Text style={styles.kbdHintText}>{t('newSession.kbdSpawnHint')}</Text>
+                                    </View>
+                                )}
+                            </View>
+                        </View>
+                    </View>
+                    <View style={[styles.rightSidebar, { width: sidebarLayout.sidebarWidth }]}>
+                        <ScrollView
+                            style={styles.rightSidebarScroll}
+                            contentContainerStyle={styles.rightSidebarContent}
+                            keyboardShouldPersistTaps="handled"
+                        >
+                            {configContent}
+                        </ScrollView>
+                    </View>
+                </View>
+            ) : (
+                <View style={styles.inner}>
+                    {isNativeMobile ? (
+                        <>
+                            <ScrollView
+                                style={styles.mobileConfigScroll}
+                                contentContainerStyle={styles.mobileConfigScrollContent}
+                                keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+                                keyboardShouldPersistTaps="handled"
+                                onScrollBeginDrag={Keyboard.dismiss}
+                                showsVerticalScrollIndicator={false}
+                            >
+                                <Pressable
+                                    onPress={Keyboard.dismiss}
+                                    style={styles.mobileKeyboardDismissArea}
+                                >
+                                    <View
+                                        onLayout={(event) => {
+                                            const nextHeight = Math.round(event.nativeEvent.layout.height);
+                                            setMobileConfigHeight((currentHeight) => (
+                                                currentHeight === nextHeight ? currentHeight : nextHeight
+                                            ));
+                                        }}
+                                        style={[styles.inlineConfigWrap, styles.mobileInlineConfigWrap]}
+                                    >
+                                        {configContent}
+                                    </View>
+                                </Pressable>
+                            </ScrollView>
+                            <View style={[styles.inlineComposerWrap, styles.mobileComposerShadow]}>
+                                {composerNode}
+                            </View>
+                        </>
+                    ) : (
+                        <>
+                            <View style={[styles.inlineComposerWrap, styles.inlineComposerWrapTop]}>
+                                {composerNode}
+                                {SHOW_KEYBOARD_HINT && (
+                                    <View style={styles.kbdHintRow}>
+                                        <Kbd>↵</Kbd>
+                                        <Text style={styles.kbdHintText}>{t('newSession.kbdSpawnHint')}</Text>
+                                    </View>
+                                )}
+                            </View>
+                            <View style={styles.inlineConfigWrap}>
+                                {configContent}
+                            </View>
+                            {Platform.OS === 'web' && activePicker && (
+                                <Pressable
+                                    style={styles.clickAwayBackdropBehind}
+                                    onPress={() => setActivePicker(null)}
+                                />
+                            )}
+                            <View style={{ flex: 1 }} />
+                        </>
+                    )}
+
+                    <View style={{ height: Math.max(12, safeArea.bottom) }} />
+                </View>
+            )}
+
+            {isNativeMobile && activePicker && nativePickerContent && (
+                <KeyboardStickyView
+                    enabled={activePicker === 'path'}
+                    style={[
+                        styles.nativePickerViewportPopover,
+                        { top: nativePickerTop },
+                    ]}
+                >
+                    <AnimatedPopup>
+                        <LocalBlurHalo borderRadius={24} />
+                        <MobileGlassSurface
+                            nativeEffect
+                            intensity={88}
+                            glassEffectStyle="regular"
+                            tintColor={theme.colors.glass.overlayTint}
+                            onLayout={(event) => {
+                                const nextHeight = Math.round(event.nativeEvent.layout.height);
+                                setNativePickerMeasuredHeight((currentHeight) => (
+                                    currentHeight === nextHeight ? currentHeight : nextHeight
+                                ));
+                            }}
+                            style={[
+                                styles.popover,
+                                styles.nativePopoverSurface,
+                                {
+                                    backgroundColor: Platform.OS === 'ios'
+                                        ? theme.colors.glass.overlay
+                                        : theme.colors.glass.backgroundStrong,
+                                },
+                            ]}
+                        >
+                            {nativePickerContent}
+                        </MobileGlassSurface>
+                    </AnimatedPopup>
+                </KeyboardStickyView>
+            )}
+
+            {/* Native: picker bottom sheet */}
+            {Platform.OS !== 'web' && !isNativeMobile && (
+                <BottomSheet
+                    visible={!!activePicker}
+                    onClose={() => setActivePicker(null)}
+                >
+                    {activePicker === 'path' ? (
+                        <PathPickerContent
+                            title="Project"
+                            items={pathItems}
+                            value={selectedPath}
+                            homeDir={selectedHomeDir}
+                            onChangeValue={setSelectedPath}
+                            onDone={() => setActivePicker(null)}
+                        />
+                    ) : pickerData ? (
+                        <PickerContent {...pickerData} onSelect={handlePickerSelect} />
+                    ) : null}
+                </BottomSheet>
+            )}
+        </KeyboardAvoidingView>
+    );
+}
+
+const worktreeFixedItems = (): PickerItem[] => [
+    { key: '__none__', label: t('newSession.noWorktree') },
+    { key: '__new__', label: t('newSession.newWorktree') },
+];
+
+const styles = StyleSheet.create((theme) => ({
+    container: {
+        flex: 1,
+        backgroundColor: Platform.select({ web: theme.colors.surfaceBase, default: 'transparent' }),
+    },
+    inner: {
+        flex: 1,
+    },
+    desktopShell: {
+        flex: 1,
+        flexDirection: 'row',
+        position: 'relative',
+    },
+    desktopMain: {
+        flex: 1,
+        minWidth: 0,
+    },
+    centeredComposerWrap: {
+        flex: 1,
+        alignItems: 'center',
+        justifyContent: 'flex-start',
+        paddingHorizontal: theme.spacing.md,
+        paddingTop: theme.spacing.xxxl * 2,
+    },
+    desktopPromptCluster: {
+        width: '100%',
+        alignItems: 'center',
+        gap: theme.spacing.xl,
+    },
+    desktopPromptTitle: {
+        fontSize: theme.typography.size.title1,
+        lineHeight: theme.typography.lineHeight.title1,
+        letterSpacing: theme.typography.tracking.title1,
+        color: theme.colors.text,
+        textAlign: 'center',
+        ...Typography.default('semiBold'),
+        ...Platform.select({ web: { userSelect: 'none' } as any, default: {} }),
+    },
+    composerWidthWrap: {
+        maxWidth: layout.maxWidth,
+        width: '100%',
+    },
+    kbdHintRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        alignSelf: 'center',
+        gap: theme.spacing.sm,
+    },
+    kbdHintText: {
+        fontSize: theme.typography.size.footnote,
+        lineHeight: theme.typography.lineHeight.footnote,
+        color: theme.colors.textMuted,
+        ...Typography.default(),
+        ...Platform.select({ web: { userSelect: 'none' } as any, default: {} }),
+    },
+    rightSidebar: {
+        flexShrink: 0,
+        alignSelf: 'stretch',
+        backgroundColor: theme.colors.groupped.background,
+        borderLeftWidth: StyleSheet.hairlineWidth,
+        borderLeftColor: theme.colors.divider,
+        zIndex: 2,
+    },
+    rightSidebarScroll: {
+        flex: 1,
+    },
+    rightSidebarContent: {
+        paddingHorizontal: 12,
+        paddingTop: 12,
+        paddingBottom: 16,
+        gap: 8,
+    },
+    inlineConfigWrap: {
+        maxWidth: layout.maxWidth,
+        width: '100%',
+        alignSelf: 'center',
+        paddingHorizontal: 12,
+        gap: 8,
+        paddingTop: 12,
+    },
+    mobileInlineConfigWrap: {
+        paddingHorizontal: 20,
+        paddingTop: 0,
+        paddingBottom: 8,
+        zIndex: 20,
+    },
+    mobileConfigScroll: {
+        flex: 1,
+    },
+    mobileConfigScrollContent: {
+        flexGrow: 1,
+        justifyContent: 'flex-end',
+        paddingBottom: 12,
+    },
+    mobileKeyboardDismissArea: {
+        flexGrow: 1,
+        justifyContent: 'flex-end',
+        paddingTop: 96,
+    },
+    inlineComposerWrap: {
+        maxWidth: layout.maxWidth,
+        width: '100%',
+        alignSelf: 'center',
+        paddingHorizontal: theme.spacing.md,
+        gap: theme.spacing.sm,
+    },
+    inlineComposerWrapTop: {
+        paddingTop: theme.spacing.xl,
+    },
+    mobileComposerShadow: {
+        paddingHorizontal: 12,
+        shadowColor: theme.colors.glass.shadow,
+        shadowOffset: { width: 0, height: 10 },
+        shadowOpacity: 1,
+        shadowRadius: 24,
+        elevation: 8,
+        zIndex: 10,
+    },
+    mobileHeaderTitle: {
+        fontSize: theme.typography.size.callout,
+        lineHeight: theme.typography.lineHeight.callout,
+        letterSpacing: theme.typography.tracking.callout,
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+    },
+    mobileHeaderBackButton: {
+        width: '100%',
+        height: '100%',
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    clickAwayBackdrop: {
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        zIndex: 1,
+    },
+    nativePickerBackdrop: {
+        zIndex: 150,
+    },
+    clickAwayBackdropBehind: {
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        zIndex: -1,
+    },
+    configBox: {
+        backgroundColor: theme.colors.input.background,
+        borderRadius: theme.radius.xxl,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        paddingVertical: theme.spacing.xs,
+        paddingHorizontal: theme.spacing.xs,
+        overflow: 'hidden',
+    },
+    mobileConfigBox: {
+        position: 'relative',
+        backgroundColor: 'transparent',
+        borderRadius: 0,
+        paddingVertical: 0,
+        paddingHorizontal: 0,
+        overflow: 'visible',
+    },
+    configBoxWithPopover: {
+        overflow: 'visible',
+    },
+    sidebarConfigBox: {
+        backgroundColor: 'transparent',
+        borderRadius: 0,
+        paddingVertical: 0,
+        paddingHorizontal: 0,
+        overflow: 'visible',
+    },
+    popover: {
+        borderRadius: theme.radius.xl,
+        paddingVertical: theme.spacing.xs,
+        marginTop: theme.spacing.xs,
+        borderWidth: 1,
+        borderColor: theme.colors.modal.border,
+        ...theme.elevation.medium,
+    },
+    nativePickerViewportPopover: {
+        position: 'absolute',
+        left: 20,
+        right: 20,
+        zIndex: 151,
+    },
+    nativePopoverSurface: {
+        width: '100%',
+        maxHeight: 264,
+        borderRadius: 24,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        marginTop: 0,
+        overflow: 'hidden',
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: theme.colors.glass.border,
+        shadowColor: theme.colors.glass.shadow,
+        shadowOffset: { width: 0, height: 12 },
+        shadowOpacity: 1,
+        shadowRadius: 32,
+        elevation: 14,
+    },
+    sidebarPopover: {
+        minWidth: 0,
+        alignSelf: 'stretch',
+        backgroundColor: 'transparent',
+        borderRadius: 0,
+        borderWidth: 0,
+        overflow: 'hidden',
+        paddingVertical: 0,
+        marginTop: -2,
+        marginRight: 6,
+        marginBottom: 6,
+        marginLeft: 24,
+        ...Platform.select({
+            web: {
+                boxShadow: 'none',
+            },
+            default: {
+                shadowOpacity: 0,
+                elevation: 0,
+            },
+        }),
+    },
+    configRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        minWidth: 0,
+        paddingHorizontal: 12,
+        paddingVertical: Platform.select({ web: 10, default: 12 }),
+        borderRadius: 12,
+        minHeight: Platform.select({ web: 0, default: 48 }),
+    },
+    configRowWithToggle: {
+        flexDirection: 'row',
+        alignItems: 'center',
+    },
+    collapseToggle: {
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        justifyContent: 'center',
+        alignItems: 'center',
+    },
+    collapsedRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        paddingHorizontal: 12,
+        paddingVertical: Platform.select({ web: 10, default: 12 }),
+        borderRadius: 12,
+        minHeight: Platform.select({ web: 0, default: 48 }),
+    },
+    collapsedIconsRow: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 2,
+        paddingHorizontal: 4,
+        paddingBottom: 8,
+    },
+    collapsedIconButton: {
+        width: 34,
+        height: 28,
+        borderRadius: 8,
+        justifyContent: 'center',
+        alignItems: 'center',
+    },
+    flashLabel: {
+        alignSelf: 'center',
+        paddingVertical: 4,
+    },
+    flashLabelText: {
+        fontSize: theme.typography.size.footnote,
+        ...Typography.default(),
+    },
+    configRowPressed: {
+        opacity: 0.6,
+    },
+    agentIcon: {
+        width: 15,
+        height: 15,
+    },
+    collapsedAgentIcon: {
+        width: 14,
+        height: 14,
+    },
+    configLabel: {
+        minWidth: 0,
+        fontSize: Platform.select({ web: theme.typography.size.small, default: theme.typography.size.callout }),
+        color: theme.colors.text,
+        ...Typography.default('semiBold'),
+        ...Platform.select({ web: { userSelect: 'none' } as any, default: {} }),
+    },
+    configPathText: {
+        fontFamily: theme.typography.family.mono,
+        fontSize: theme.typography.size.footnote,
+        color: theme.colors.textSecondary,
+    },
+    configValueText: {
+        flex: 1,
+        flexShrink: 1,
+    },
+    configInlineField: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 4,
+        minWidth: 0,
+        flexShrink: 1,
+    },
+    configInlineText: {
+        minWidth: 0,
+        flexShrink: 1,
+    },
+    inputBox: {
+        backgroundColor: theme.colors.input.background,
+        borderRadius: theme.radius.xxl,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        overflow: 'hidden',
+        paddingVertical: 2,
+        paddingBottom: theme.spacing.sm,
+        paddingHorizontal: theme.spacing.sm,
+    },
+    mobileInputBox: {
+        minHeight: 98,
+        flexDirection: 'column',
+        alignItems: 'stretch',
+        backgroundColor: Platform.select({
+            ios: 'transparent',
+            android: theme.colors.glass.backgroundStrong,
+            default: theme.colors.glass.backgroundStrong,
+        }),
+        borderRadius: 26,
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: theme.colors.glass.border,
+        paddingVertical: 6,
+        paddingLeft: 8,
+        paddingRight: 6,
+    },
+    inputField: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        paddingLeft: 8,
+        paddingRight: 8,
+        paddingVertical: 4,
+        minHeight: 40,
+    },
+    mobileInputField: {
+        flex: 1,
+        minWidth: 0,
+        minHeight: 44,
+        paddingLeft: 10,
+        paddingRight: 6,
+        paddingVertical: 0,
+    },
+    actionButtonsContainer: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        paddingHorizontal: 0,
+        minHeight: Platform.select({ web: 0, default: 46 }),
+    },
+    mobileActionButtonsContainer: {
+        width: '100%',
+        minHeight: 40,
+        justifyContent: 'space-between',
+        gap: 2,
+    },
+    mobileComposerLeftControls: {
+        flex: 1,
+        minWidth: 0,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 2,
+        overflow: 'hidden',
+    },
+    composerAgentButton: {
+        height: 36,
+        maxWidth: 132,
+        minWidth: 0,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 6,
+        paddingHorizontal: 9,
+        borderRadius: 18,
+    },
+    composerAgentLabel: {
+        minWidth: 0,
+        flexShrink: 1,
+        color: theme.colors.button.secondary.tint,
+        fontSize: theme.typography.size.small,
+        ...Typography.default('semiBold'),
+    },
+    composerControlActive: {
+        backgroundColor: theme.colors.glass.backgroundSubtle,
+    },
+    actionButtonsLeft: {
+        flexDirection: 'row',
+        gap: Platform.select({ web: 8, default: 2 }),
+        flex: 1,
+        overflow: 'hidden',
+    },
+    composerActionButton: {
+        width: 38,
+        height: 38,
+        borderRadius: 19,
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    sendButton: {
+        width: COMPOSER_SEND_BUTTON_SIZE,
+        height: COMPOSER_SEND_BUTTON_SIZE,
+        borderRadius: COMPOSER_SEND_BUTTON_SIZE / 2,
+        justifyContent: 'center',
+        alignItems: 'center',
+        flexShrink: 0,
+        marginLeft: 8,
+    },
+    sendButtonActive: {
+        backgroundColor: theme.colors.button.primary.background,
+    },
+    sendButtonInactive: {
+        backgroundColor: theme.colors.button.primary.disabled,
+    },
+    mobileSendButton: {
+        width: 38,
+        height: 38,
+        borderRadius: 19,
+        marginLeft: 0,
+        backgroundColor: Platform.select({
+            ios: 'transparent',
+            android: theme.colors.glass.backgroundStrong,
+            default: 'transparent',
+        }),
+        borderWidth: StyleSheet.hairlineWidth,
+        borderColor: theme.colors.glass.highlight,
+        overflow: 'hidden',
+    },
+    mobileSendButtonActive: {
+        opacity: 1,
+    },
+    mobileSendButtonInactive: {
+        opacity: 0.56,
+    },
+    sendButtonInner: {
+        width: '100%',
+        height: '100%',
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    sendButtonInnerPressed: {
+        opacity: 0.7,
+    },
+    sendButtonIcon: {
+        color: theme.colors.button.primary.tint,
+    },
+    offlineHelp: {
+        flexDirection: 'row',
+        alignItems: 'flex-start',
+        gap: 8,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: 12,
+    },
+    offlineHelpTitle: {
+        fontSize: theme.typography.size.small,
+        ...Typography.default('semiBold'),
+        marginBottom: theme.spacing.xs,
+    },
+    offlineHelpText: {
+        fontSize: theme.typography.size.footnote,
+        lineHeight: theme.typography.lineHeight.footnote + 2,
+        ...Typography.default(),
+    },
+}));
+
+// Bottom sheet styles
+const sheetStyles = {
+    iosContainer: {
+        flex: 1,
+    } as const,
+    handleRow: {
+        alignItems: 'center' as const,
+        paddingTop: 10,
+        paddingBottom: 6,
+    },
+    handle: {
+        width: 36,
+        height: 4,
+        borderRadius: 2,
+        opacity: 0.3,
+    },
+    overlay: {
+        flex: 1,
+        justifyContent: 'flex-end' as const,
+    },
+    backdrop: {
+        position: 'absolute' as const,
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        overflow: 'hidden' as const,
+    },
+    backdropScrim: {
+        ...StyleSheet.absoluteFillObject,
+        backgroundColor: 'rgba(0, 0, 0, 0.14)',
+    },
+    sheet: {
+        borderTopLeftRadius: 16,
+        borderTopRightRadius: 16,
+        maxHeight: '70%' as const,
+    },
+    sheetSurface: {
+        borderTopLeftRadius: 24,
+        borderTopRightRadius: 24,
+        overflow: 'hidden' as const,
+        borderWidth: StyleSheet.hairlineWidth,
+    },
+};
+
+// Picker styles
+const pickerStyles = {
+    container: {
+        paddingHorizontal: 16,
+        paddingBottom: 8,
+    } as const,
+    embeddedContainer: {
+        width: '100%',
+        maxWidth: '100%',
+        minWidth: 0,
+        alignSelf: 'stretch',
+        paddingHorizontal: 0,
+        paddingBottom: 2,
+    } as const,
+    composerSettingsContainer: {
+        paddingHorizontal: 0,
+        paddingTop: 4,
+        paddingBottom: 8,
+    } as const,
+    composerPickerHeader: {
+        minHeight: 40,
+        flexDirection: 'row' as const,
+        alignItems: 'center' as const,
+        gap: 4,
+        paddingBottom: 4,
+    } as const,
+    composerPickerBackButton: {
+        width: 36,
+        height: 36,
+        borderRadius: 18,
+        alignItems: 'center' as const,
+        justifyContent: 'center' as const,
+    } as const,
+    composerPickerTitle: {
+        flex: 1,
+        minWidth: 0,
+        fontSize: 14,
+        ...Typography.default('semiBold'),
+    } as const,
+    title: {
+        fontSize: 18,
+        paddingVertical: 12,
+        paddingHorizontal: 4,
+        ...Typography.default('semiBold'),
+        ...Platform.select({ web: { userSelect: 'none' } as any, default: {} }),
+    } as const,
+    titleRow: {
+        flexDirection: 'row' as const,
+        alignItems: 'center' as const,
+        justifyContent: 'space-between' as const,
+    },
+    doneButtonPressable: {
+        width: 44,
+        height: 44,
+        alignItems: 'center' as const,
+        justifyContent: 'center' as const,
+    },
+    doneButtonGlass: {
+        width: 40,
+        height: 36,
+        borderRadius: 18,
+        alignItems: 'center' as const,
+        justifyContent: 'center' as const,
+        overflow: 'hidden' as const,
+        borderWidth: 1,
+        backgroundColor: 'rgba(255,255,255,0.08)',
+    },
+    searchRow: {
+        flexDirection: 'row' as const,
+        alignItems: 'center' as const,
+        gap: 10,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: 12,
+        marginBottom: 8,
+    },
+    embeddedSearchRow: {
+        width: '100%',
+        minWidth: 0,
+        paddingHorizontal: 4,
+        paddingVertical: 8,
+        borderRadius: 0,
+        marginBottom: 4,
+    } as const,
+    searchInput: {
+        flex: 1,
+        minWidth: 0,
+        fontSize: 15,
+        padding: 0,
+        ...Typography.default(),
+        ...Platform.select({ web: { outlineStyle: 'none' } as any, default: {} }),
+    } as const,
+    pathInputRow: {
+        flexDirection: 'row' as const,
+        alignItems: 'center' as const,
+        gap: 10,
+        paddingHorizontal: 12,
+        minHeight: 46,
+        borderRadius: 12,
+        marginBottom: 8,
+        borderWidth: 1,
+    },
+    embeddedPathInputRow: {
+        width: '100%',
+        minWidth: 0,
+        paddingHorizontal: 4,
+        minHeight: 38,
+        borderRadius: 0,
+        borderWidth: 0,
+        marginBottom: 4,
+    } as const,
+    pathInputField: {
+        flex: 1,
+        minWidth: 0,
+    } as const,
+    pathTextInput: {
+        fontSize: 16,
+        minHeight: 44,
+        paddingVertical: 0,
+        ...Typography.default(),
+        ...Platform.select({
+            android: { textAlignVertical: 'center' as const },
+            web: { outlineStyle: 'none' } as any,
+            default: {},
+        }),
+    } as const,
+    embeddedPathTextInput: {
+        fontSize: 15,
+        minHeight: 34,
+    } as const,
+    pathMetaText: {
+        fontSize: 13,
+        paddingHorizontal: 4,
+        paddingBottom: 8,
+        ...Typography.default(),
+        ...Platform.select({ web: { userSelect: 'none' } as any, default: {} }),
+    } as const,
+    sectionLabel: {
+        fontSize: 13,
+        paddingHorizontal: 4,
+        paddingBottom: 8,
+        ...Typography.default('semiBold'),
+        ...Platform.select({ web: { userSelect: 'none' } as any, default: {} }),
+    } as const,
+    sectionLabelInline: {
+        paddingTop: 8,
+    } as const,
+    pinButton: {
+        paddingHorizontal: 4,
+        paddingVertical: 4,
+        marginLeft: 4,
+    } as const,
+    option: {
+        flexDirection: 'row' as const,
+        alignItems: 'center' as const,
+        gap: 12,
+        paddingHorizontal: 12,
+        paddingVertical: 12,
+        borderRadius: 12,
+    },
+    embeddedOption: {
+        width: '100%',
+        maxWidth: '100%',
+        minWidth: 0,
+        paddingHorizontal: 4,
+        paddingVertical: 8,
+        borderRadius: 0,
+    } as const,
+    optionPressed: {
+        opacity: 0.6,
+    } as const,
+    optionText: {
+        minWidth: 0,
+        flexShrink: 1,
+        fontSize: 15,
+        ...Typography.default(),
+        ...Platform.select({ web: { userSelect: 'none' } as any, default: {} }),
+    } as const,
+    divider: {
+        height: 1,
+        marginHorizontal: 12,
+        marginVertical: 4,
+    } as const,
+    optionList: {
+        flexGrow: 0,
+        flexShrink: 1,
+    } as const,
+    embeddedOptionList: {
+        width: '100%',
+        maxWidth: '100%',
+        minWidth: 0,
+        maxHeight: 176,
+    } as const,
+    embeddedOptionListContent: {
+        width: '100%',
+        maxWidth: '100%',
+        minWidth: 0,
+    } as const,
+    emptyText: {
+        fontSize: 14,
+        textAlign: 'center' as const,
+        paddingVertical: 20,
+        ...Typography.default(),
+        ...Platform.select({ web: { userSelect: 'none' } as any, default: {} }),
+    } as const,
+};
+
+export default React.memo(NewSessionScreen);
